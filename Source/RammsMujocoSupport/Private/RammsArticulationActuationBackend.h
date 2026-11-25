@@ -93,6 +93,16 @@ public:
 	{
 		return Active().SetMotorTorqueLimit(MotorId, MinTorque, MaxTorque);
 	}
+	/** The active engine's (the Chaos articulation has none of these: a caller's loop is then its own, once a
+	 *  tick, and nothing is known of the ground). */
+	virtual bool SetVelocityServo(FName MotorId, float TargetRate, const FRammsVelocityGains& Gains, float TorqueMin, float TorqueMax,
+		const FRammsVelocityServoExtras& Extras) override;
+	virtual bool GetVelocityDriveIntegral(FName MotorId, float& OutTorque) const override { return Active().GetVelocityDriveIntegral(MotorId, OutTorque); }
+	virtual bool GetMotorBrakeLoad(FName MotorId, float& OutTorque) const override { return Active().GetMotorBrakeLoad(MotorId, OutTorque); }
+	virtual bool GetGroundSupport(TConstArrayView<FName> WheelMotors, float WindowSeconds, FRammsGroundSupport& Out) const override
+	{
+		return Active().GetGroundSupport(WheelMotors, WindowSeconds, Out);
+	}
 
 private:
 	IRammsActuationBackend& Active() const;

@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "RammsMujocoActuationBackend.h"
+#include "RammsMjGroundSupportLibrary.h"
 #include "RammsRobotBaseComponent.h"
 #include "MuJoCo/Core/AMjManager.h"
 #include "MuJoCo/Core/MjArticulation.h"
@@ -344,6 +345,80 @@ FRammsMujocoActuationBackend::~FRammsMujocoActuationBackend()
 bool FRammsMujocoActuationBackend::SetVelocityDrive(FName MotorId, float TargetRate, const FRammsVelocityGains& Gains,
 	float TorqueMin, float TorqueMax)
 {
+	return SetVelocityServo(MotorId, TargetRate, Gains, TorqueMin, TorqueMax, FRammsVelocityServoExtras());
+}
+
+bool FRammsMujocoActuationBackend::GetVelocityDriveIntegral(FName MotorId, float& OutTorque) const
+{
+	if (!DriveTable)
+	{
+		return false;
+	}
+	FScopeLock			 Lock(&DriveTable->Lock);
+	const FPhysicsDrive* Drive = DriveTable->Drives.Find(MotorId);
+	if (!Drive)
+	{
+		return false;
+	}
+	OutTorque = static_cast<float>(Drive->Integral);
+	return true;
+}
+
+bool FRammsMujocoActuationBackend::GetMotorBrakeLoad(FName MotorId, float& OutTorque) const
+{
+	if (!DriveTable)
+	{
+		return false;
+	}
+	FScopeLock			 Lock(&DriveTable->Lock);
+	const FPhysicsBrake* Brake = DriveTable->Brakes.Find(MotorId);
+	if (!Brake || !Brake->bEngaged || !Brake->bLoadRead)
+	{
+		return false;
+	}
+	OutTorque = static_cast<float>(Brake->Load);
+	return true;
+}
+
+bool FRammsMujocoActuationBackend::GetGroundSupport(TConstArrayView<FName> WheelMotors, float WindowSeconds, FRammsGroundSupport& Out) const
+{
+	const URammsRobotBaseComponent* Base = BaseComponent.Get();
+	if (!Base)
+	{
+		return false;
+	}
+	const FRammsMjGroundSupport Read = URammsMjGroundSupportLibrary::GetGroundSupport(Base, TArray<FName>(WheelMotors), WindowSeconds);
+	if (!Read.bValid || Read.Wheels.Num() != WheelMotors.Num())
+	{
+		return false;
+	}
+	Out = FRammsGroundSupport();
+	Out.MassKg = Read.MassKg;
+	Out.CentreOfMass = Read.CenterOfMass;
+	for (const FRammsMjBodyContact& Wheel : Read.Wheels)
+	{
+		FRammsWheelGround& W = Out.Wheels.AddDefaulted_GetRef();
+		W.bBearing = Wheel.Contacts > 0 && Wheel.NormalForceN > 0.0f;
+		W.NormalForceN = Wheel.NormalForceN;
+		W.Point = Wheel.Point;
+		W.Friction = Wheel.Friction;
+	}
+	FVector Weighted = FVector::ZeroVector;
+	for (const FRammsMjBodyContact& Other : Read.Others)
+	{
+		Out.OtherNormalForceN += Other.NormalForceN;
+		Weighted += Other.Point * Other.NormalForceN;
+	}
+	if (Out.OtherNormalForceN > 0.0f)
+	{
+		Out.OtherPoint = Weighted / Out.OtherNormalForceN;
+	}
+	return true;
+}
+
+bool FRammsMujocoActuationBackend::SetVelocityServo(FName MotorId, float TargetRate, const FRammsVelocityGains& Gains, float TorqueMin, float TorqueMax,
+	const FRammsVelocityServoExtras& Extras)
+{
 	// False hands the loop back to the base, which then commands the motor once
 	// per tick. A loop this backend was already running would otherwise stay in
 	// the table and keep staging its old output from the physics thread every
@@ -393,8 +468,10 @@ bool FRammsMujocoActuationBackend::SetVelocityDrive(FName MotorId, float TargetR
 		// accumulated under the old gains would be applied at once under the new
 		// ones (and never bleed off with Ki 0). The same gains arrive every tick,
 		// so this only fires on a real change.
-		if (Drive.Kp != Gains.Kp || Drive.Ki != Gains.Ki || Drive.MaxIntegral != Gains.MaxIntegralTorque
-			|| Drive.StiffKdGiven != Gains.StiffDamping || Drive.StiffKiGiven != Gains.StiffIntegral)
+		// (Unless the caller keeps it: FRammsVelocityServoExtras::bKeepIntegral.)
+		if (!Extras.bKeepIntegral
+			&& (Drive.Kp != Gains.Kp || Drive.Ki != Gains.Ki || Drive.MaxIntegral != Gains.MaxIntegralTorque || Drive.StiffKdGiven != Gains.StiffDamping
+				|| Drive.StiffKiGiven != Gains.StiffIntegral))
 		{
 			Drive.Integral = 0.0;
 		}
@@ -411,6 +488,12 @@ bool FRammsMujocoActuationBackend::SetVelocityDrive(FName MotorId, float TargetR
 		Drive.StiffKiGiven = Gains.StiffIntegral;
 		Drive.Lo = TorqueMin;
 		Drive.Hi = TorqueMax;
+		Drive.TargetAcceleration = Extras.TargetAcceleration;
+		Drive.FeedForward = Extras.FeedForwardTorque;
+		if (Extras.bSetIntegral)
+		{
+			Drive.Integral = Gains.MaxIntegralTorque > 0.0f ? FMath::Clamp(Extras.Integral, -Gains.MaxIntegralTorque, Gains.MaxIntegralTorque) : Extras.Integral;
+		}
 		// A stiff loop: as the motor's gains ask (ramms.mj.StiffDrive 1), none
 		// (0), or -- experiments, 2 -- the motors named in StiffDriveMotors at
 		// the setting's gains.
@@ -672,6 +755,10 @@ bool FRammsMujocoActuationBackend::SetMotorBrake(FName MotorId, bool bEngaged)
 	Brake.DofAdr = DofAdr;
 	Brake.JointName = MoveTemp(JointName);
 	Brake.Torque = Torque;
+	if (!Brake.bEngaged)
+	{
+		Brake.bLoadRead = false; // engaged afresh: its load is read from the next step
+	}
 	Brake.bEngaged = true;
 	return true;
 }
@@ -733,6 +820,10 @@ void FRammsMujocoActuationBackend::StepTable(FDriveTable& Table, mjModel_* Model
 	{
 		StepEfforts(Table, Model, Data, Dt);
 	}
+	if (Table.bAlive && Dt > 0.0)
+	{
+		ReadBrakeLoads(Table, Model, Data);
+	}
 	// Then, on a dead table too: they still put back what they raised and
 	// narrowed (and what the stiff loops made servos).
 	StepBrakes(Table, Model);
@@ -744,6 +835,37 @@ void FRammsMujocoActuationBackend::StepTable(FDriveTable& Table, mjModel_* Model
 	}
 	StepDrives(Table, Model, Data, Dt);
 	StepProfiles(Table, Model, Data, Dt);
+}
+
+void FRammsMujocoActuationBackend::ReadBrakeLoads(FDriveTable& Table, const mjModel_* Model, const mjData_* Data)
+{
+	// A brake is its joint's friction loss, raised: one row of the step's
+	// solve, among the friction rows that follow the equalities. Its force is
+	// what the brake held in that step: with the motor's own torque, the
+	// wheel's share of whatever pulls the robot. One step's force swings with
+	// the contacts', so a few are smoothed.
+	constexpr double SmoothSteps = 8.0;
+	for (TPair<FName, FPhysicsBrake>& Pair : Table.Brakes)
+	{
+		FPhysicsBrake& Brake = Pair.Value;
+		if (!Brake.bEngaged || Brake.RaisedIn != Model || Brake.DofAdr < 0 || Brake.DofAdr >= Model->nv)
+		{
+			Brake.bLoadRead = false;
+			continue;
+		}
+		const int32 First = Data->ne;
+		const int32 End = FMath::Min<int32>(Data->ne + Data->nf, Data->nefc);
+		for (int32 Row = First; Row < End; ++Row)
+		{
+			if (Data->efc_type[Row] == mjCNSTR_FRICTION_DOF && Data->efc_id[Row] == Brake.DofAdr)
+			{
+				const double Force = Data->efc_force[Row];
+				Brake.Load = Brake.bLoadRead ? Brake.Load + (Force - Brake.Load) / SmoothSteps : Force;
+				Brake.bLoadRead = true;
+				break;
+			}
+		}
+	}
 }
 
 void FRammsMujocoActuationBackend::StepBrakes(FDriveTable& Table, mjModel_* Model)
@@ -932,8 +1054,20 @@ void FRammsMujocoActuationBackend::StepDrives(FDriveTable& Table, mjModel_* Mode
 		// loop still closed -- until the next one arrives. Dt is 0 while the
 		// simulation is paused, so a pause never ages it.
 		constexpr double StaleCommandSeconds = 0.5;
+		// (The target's own rate of change, SetVelocityServo: where it stands at
+		// the middle of the step about to run, never through rest.)
+		const double SinceWas = Drive.SinceCommand;
 		Drive.SinceCommand += Dt;
-		const double Target = Drive.SinceCommand > StaleCommandSeconds ? 0.0 : Drive.Target;
+		double Moved = Drive.Target;
+		if (Drive.TargetAcceleration != 0.0 && Drive.Target != 0.0)
+		{
+			Moved = Drive.Target + Drive.TargetAcceleration * (SinceWas + 0.5 * Dt);
+			if (Moved * Drive.Target < 0.0)
+			{
+				Moved = 0.0;
+			}
+		}
+		const double Target = Drive.SinceCommand > StaleCommandSeconds ? 0.0 : Moved;
 		const int32	 Id = Drive.ActuatorId;
 		const double Gear = Model->actuator_gear[6 * Id];
 		const bool	 bOurs = Table.Stiffened.Contains(Id);
@@ -986,7 +1120,9 @@ void FRammsMujocoActuationBackend::StepDrives(FDriveTable& Table, mjModel_* Mode
 			{
 				Integral = FMath::Clamp(Integral, -Drive.MaxIntegral, Drive.MaxIntegral);
 			}
-			const double Force = KdA * Gear * (QdTarget - Qd) + Integral;
+			// (A torque fed forward, SetVelocityServo: in the actuator's force, beside the integral.)
+			const double Fed = Drive.FeedForward / Gear;
+			const double Force = KdA * Gear * (QdTarget - Qd) + Integral + Fed;
 			const bool	 bSaturated = Force < Lo || Force > Hi;
 			if (bSaturated)
 			{
@@ -1023,7 +1159,7 @@ void FRammsMujocoActuationBackend::StepDrives(FDriveTable& Table, mjModel_* Mode
 			Model->actuator_forcerange[2 * Id] = Lo;
 			Model->actuator_forcerange[2 * Id + 1] = Hi;
 			Model->actuator_ctrllimited[Id] = false;
-			Table.Articulation->StageInternalControl(Id, Gear * QdTarget + Integral / KdA);
+			Table.Articulation->StageInternalControl(Id, Gear * QdTarget + (Integral + Fed) / KdA);
 			continue;
 		}
 		// The same PI the base runs, in the joint's sense: integral capped,
@@ -1034,7 +1170,7 @@ void FRammsMujocoActuationBackend::StepDrives(FDriveTable& Table, mjModel_* Mode
 		{
 			Integral = FMath::Clamp(Integral, -Drive.MaxIntegral, Drive.MaxIntegral);
 		}
-		double Output = Drive.Kp * Error + Integral;
+		double Output = Drive.Kp * Error + Integral + Drive.FeedForward;
 		if (Drive.Lo < Drive.Hi)
 		{
 			const double Clamped = FMath::Clamp(Output, Drive.Lo, Drive.Hi);

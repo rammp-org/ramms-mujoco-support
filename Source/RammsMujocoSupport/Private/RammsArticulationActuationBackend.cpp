@@ -203,6 +203,18 @@ bool FRammsArticulationActuationBackend::SetVelocityDrive(FName MotorId, float T
 	return Engine.SetVelocityDrive(MotorId, TargetRate, Gains, TorqueMin, TorqueMax);
 }
 
+bool FRammsArticulationActuationBackend::SetVelocityServo(FName MotorId, float TargetRate, const FRammsVelocityGains& Gains, float TorqueMin, float TorqueMax,
+	const FRammsVelocityServoExtras& Extras)
+{
+	// As SetVelocityDrive: only the active engine runs a loop.
+	IRammsActuationBackend& Engine = Active();
+	IRammsActuationBackend& Other = &Engine == static_cast<IRammsActuationBackend*>(&Chaos)
+		? static_cast<IRammsActuationBackend&>(Mujoco)
+		: static_cast<IRammsActuationBackend&>(Chaos);
+	Other.ClearVelocityDrive(MotorId);
+	return Engine.SetVelocityServo(MotorId, TargetRate, Gains, TorqueMin, TorqueMax, Extras);
+}
+
 void FRammsArticulationActuationBackend::ClearVelocityDrive(FName MotorId)
 {
 	Mujoco.ClearVelocityDrive(MotorId);

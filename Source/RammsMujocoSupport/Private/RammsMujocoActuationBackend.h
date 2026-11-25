@@ -67,6 +67,20 @@ public:
 	virtual bool SetVelocityDrive(FName MotorId, float TargetRate, const FRammsVelocityGains& Gains,
 		float TorqueMin, float TorqueMax) override;
 	virtual void ClearVelocityDrive(FName MotorId) override;
+	/** SetVelocityDrive's loop with a caller's gains, its target moving at
+	 *  Extras.TargetAcceleration between commands (never through rest) and
+	 *  Extras.FeedForwardTorque added to its output, in the same callback.
+	 *  (A stiff loop -- Gains.StiffDamping under ramms.mj.StiffDrive -- takes
+	 *  the torque fed forward and not the target's own rate of change.) */
+	virtual bool SetVelocityServo(FName MotorId, float TargetRate, const FRammsVelocityGains& Gains, float TorqueMin, float TorqueMax,
+		const FRammsVelocityServoExtras& Extras) override;
+	virtual bool GetVelocityDriveIntegral(FName MotorId, float& OutTorque) const override;
+	/** The force of the joint's friction-loss constraint in the last step's
+	 *  solve (the brake is that friction, raised), smoothed over a few steps. */
+	virtual bool GetMotorBrakeLoad(FName MotorId, float& OutTorque) const override;
+	/** URammsMjGroundSupportLibrary's reading, the bodies other than the
+	 *  wheels asked about gathered to one force and point. */
+	virtual bool GetGroundSupport(TConstArrayView<FName> WheelMotors, float WindowSeconds, FRammsGroundSupport& Out) const override;
 	/** Steps the profile in the same pre-step callback, every physics step. */
 	virtual bool SetPositionProfile(FName MotorId, float Target, float MaxVelocity, float MaxAcceleration,
 		float StartFrom) override;
@@ -149,6 +163,10 @@ private:
 		double Lo = 0.0;
 		double Hi = 0.0;
 		double Integral = 0.0;
+		/** SetVelocityServo's extras: the target's own rate of change between
+		 *  commands (never through rest) and a torque added to the output. */
+		double TargetAcceleration = 0.0;
+		double FeedForward = 0.0;
 		/** A stiff loop's damping and integral at the joint (0: the plain loop),
 		 *  and the gains' own figures (a change starts the integral over). */
 		double StiffKd = 0.0;
@@ -199,6 +217,11 @@ private:
 		double			Original = 0.0;
 		double			OriginalRef[2] = {};
 		double			OriginalImp[5] = {};
+		/** What the friction held in the last steps (N*m, the joint's sense;
+		 *  GetMotorBrakeLoad), and whether a step has been read since it was
+		 *  engaged. */
+		double Load = 0.0;
+		bool   bLoadRead = false;
 	};
 
 	/** A motor's brake as SetMotorBrake would apply it: the model, the joint
@@ -310,6 +333,8 @@ private:
 	 *  paused. */
 	static void StepTable(FDriveTable& Table, mjModel_* Model, const mjData_* Data);
 	static void StepBrakes(FDriveTable& Table, mjModel_* Model);
+	/** Each engaged brake's load, from the solve of the step just finished. */
+	static void ReadBrakeLoads(FDriveTable& Table, const mjModel_* Model, const mjData_* Data);
 	static void StepDrives(FDriveTable& Table, mjModel_* Model, const mjData_* Data, double Dt);
 	/** Puts back every actuator StepDrives made a servo that is not in Keep
 	 *  (null: every one). */

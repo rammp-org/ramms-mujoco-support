@@ -22,6 +22,7 @@ namespace
 		int32  Slot = 0;
 		double Force = 0.0;						// the step's contacts on it together (N)
 		double Weighted[3] = { 0.0, 0.0, 0.0 }; // their points (MuJoCo world, m) weighted by their force
+		double Friction = 0.0;					// their sliding friction coefficients, weighted likewise
 		int32  Contacts = 0;
 	};
 
@@ -106,6 +107,7 @@ namespace
 				L.Weighted[k] += C.pos[k] * Force[0];
 			}
 			L.Force += Force[0];
+			L.Friction += C.friction[0] * Force[0];
 			++L.Contacts;
 		}
 	}
@@ -157,11 +159,13 @@ namespace
 		double Impulse = 0.0;
 		double Weighted[3] = { 0.0, 0.0, 0.0 };
 		double Bearing = 0.0;
+		double Friction = 0.0;
 		int32  Contacts = 0;
 
 		void Add(const FStepLoad& L, double Dt)
 		{
 			Impulse += L.Force * Dt;
+			Friction += L.Friction * Dt;
 			for (int32 k = 0; k < 3; ++k)
 			{
 				Weighted[k] += L.Weighted[k] * Dt;
@@ -179,6 +183,7 @@ namespace
 			{
 				const double Mean[3] = { Weighted[0] / Impulse, Weighted[1] / Impulse, Weighted[2] / Impulse };
 				Out.Point = URLabAxisConv::MjPositionToUe(Mean);
+				Out.Friction = static_cast<float>(Friction / Impulse);
 			}
 		}
 	};
