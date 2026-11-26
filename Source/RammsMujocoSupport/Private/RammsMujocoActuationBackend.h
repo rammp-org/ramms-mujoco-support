@@ -75,6 +75,11 @@ public:
 	virtual bool SetVelocityServo(FName MotorId, float TargetRate, const FRammsVelocityGains& Gains, float TorqueMin, float TorqueMax,
 		const FRammsVelocityServoExtras& Extras) override;
 	virtual bool GetVelocityDriveIntegral(FName MotorId, float& OutTorque) const override;
+	/** A compiled actuator on a hinge whose body hangs from another body of
+	 *  the robot: its loop reads, every physics step, how that body turns
+	 *  about the hinge's axis and how the hinge's own body moves over the
+	 *  robot's root body (FRammsVelocityServoExtras::bFollowLeg). */
+	virtual bool CanFollowLeg(FName MotorId) const override;
 	/** The force of the joint's friction-loss constraint in the last step's
 	 *  solve (the brake is that friction, raised), smoothed over a few steps. */
 	virtual bool GetMotorBrakeLoad(FName MotorId, float& OutTorque) const override;
@@ -167,6 +172,10 @@ private:
 		 *  commands (never through rest) and a torque added to the output. */
 		double TargetAcceleration = 0.0;
 		double FeedForward = 0.0;
+		/** ...and that the loop follows its wheel's leg (FRammsVelocityServoExtras::
+		 *  bFollowLeg), the wheel rolling on RollRadius (m; 0: its link's turn alone). */
+		bool   bFollowLeg = false;
+		double RollRadius = 0.0;
 		/** A stiff loop's damping and integral at the joint (0: the plain loop),
 		 *  and the gains' own figures (a change starts the integral over). */
 		double StiffKd = 0.0;
@@ -234,6 +243,13 @@ private:
 	/** A motor's compiled joint-transmission actuator: its engine, model and
 	 *  id. False before it is compiled, or for another transmission. */
 	bool ResolveJointActuator(FName MotorId, UMjPhysicsEngine*& OutEngine, const mjModel_*& OutModel, int32& OutActuatorId) const;
+
+	/** What a wheel's leg turns it by this step (rad/s, the joint's sense;
+	 *  FRammsVelocityServoExtras::LegFollowRate): the body the joint at DofAdr
+	 *  hangs from as it turns about the joint's axis, and the joint's own body
+	 *  as it moves over the robot's root body. 0 for a joint that is no hinge,
+	 *  or hangs from the world. */
+	static double LegFollowRate(const mjModel_* Model, const mjData_* Data, int32 DofAdr, double RollRadius);
 
 	/** One physics step of a motor's actuator force (GetMotorEffort): the
 	 *  joint-sense force over the step just finished, how long the step was,

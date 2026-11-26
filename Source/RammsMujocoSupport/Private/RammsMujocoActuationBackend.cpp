@@ -364,6 +364,73 @@ bool FRammsMujocoActuationBackend::GetVelocityDriveIntegral(FName MotorId, float
 	return true;
 }
 
+bool FRammsMujocoActuationBackend::CanFollowLeg(FName MotorId) const
+{
+	UMjPhysicsEngine* Engine = nullptr;
+	const mjModel*	  Model = nullptr;
+	int32			  Id = INDEX_NONE;
+	if (!ResolveJointActuator(MotorId, Engine, Model, Id))
+	{
+		return false; // not compiled yet, or no joint to follow
+	}
+	const int32 Joint = Model->actuator_trnid[2 * Id];
+	if (Joint < 0 || Joint >= Model->njnt || Model->jnt_type[Joint] != mjJNT_HINGE)
+	{
+		return false;
+	}
+	// (Hung from the world, there is no leg.)
+	return Model->body_parentid[Model->jnt_bodyid[Joint]] > 0;
+}
+
+double FRammsMujocoActuationBackend::LegFollowRate(const mjModel* Model, const mjData* Data, int32 DofAdr, double RollRadius)
+{
+	const int32 Joint = Model->dof_jntid[DofAdr];
+	if (Joint < 0 || Model->jnt_type[Joint] != mjJNT_HINGE)
+	{
+		return 0.0;
+	}
+	const int32 Body = Model->jnt_bodyid[Joint];
+	const int32 Parent = Model->body_parentid[Body];
+	const int32 Root = Model->body_rootid[Body];
+	if (Parent <= 0 || Root <= 0)
+	{
+		return 0.0;
+	}
+	// (Velocities: rotation then translation, world axes, each at its body's own
+	// frame origin -- mjOBJ_XBODY; mjOBJ_BODY would give them at the bodies'
+	// centres of mass, which for the root is somewhere else.)
+	mjtNum Carrier[6], Hub[6], Base[6];
+	mj_objectVelocity(Model, Data, mjOBJ_XBODY, Parent, Carrier, 0);
+	const mjtNum* A = Data->xaxis + 3 * Joint;
+	const FVector Axis(A[0], A[1], A[2]);
+	const double  CarrierTurn = Carrier[0] * A[0] + Carrier[1] * A[1] + Carrier[2] * A[2];
+	FVector		  HubOverBody = FVector::ZeroVector;
+	if (RollRadius > 0.0)
+	{
+		mj_objectVelocity(Model, Data, mjOBJ_XBODY, Body, Hub, 0);
+		mj_objectVelocity(Model, Data, mjOBJ_XBODY, Root, Base, 0);
+		// The hub: the joint's anchor, a point on the axle, which the wheel's
+		// own spin does not move. It moves at its body's v + w x r, and the
+		// root's point where it is at the root's.
+		const mjtNum* At = Data->xanchor + 3 * Joint;
+		const mjtNum* P = Data->xpos + 3 * Body;
+		const mjtNum* Q = Data->xpos + 3 * Root;
+		const FVector FromWheel(At[0] - P[0], At[1] - P[1], At[2] - P[2]);
+		const FVector FromRoot(At[0] - Q[0], At[1] - Q[1], At[2] - Q[2]);
+		const FVector HubMoves = FVector(Hub[3], Hub[4], Hub[5]) + FVector::CrossProduct(FVector(Hub[0], Hub[1], Hub[2]), FromWheel);
+		const FVector RootMoves = FVector(Base[3], Base[4], Base[5]) + FVector::CrossProduct(FVector(Base[0], Base[1], Base[2]), FromRoot);
+		HubOverBody = HubMoves - RootMoves;
+	}
+	// Up is against gravity (the model's own; +Z where it has none, and exactly where it points straight down).
+	const FVector Gravity(Model->opt.gravity[0], Model->opt.gravity[1], Model->opt.gravity[2]);
+	FVector		  Up = FVector::UpVector;
+	if (Gravity.X != 0.0 || Gravity.Y != 0.0 || Gravity.Z > 0.0)
+	{
+		Up = -Gravity.GetSafeNormal();
+	}
+	return FRammsVelocityServoExtras::LegFollowRate(CarrierTurn, HubOverBody, Axis, Up, RollRadius);
+}
+
 bool FRammsMujocoActuationBackend::GetMotorBrakeLoad(FName MotorId, float& OutTorque) const
 {
 	if (!DriveTable)
@@ -491,6 +558,8 @@ bool FRammsMujocoActuationBackend::SetVelocityServo(FName MotorId, float TargetR
 		Drive.Hi = TorqueMax;
 		Drive.TargetAcceleration = Extras.TargetAcceleration;
 		Drive.FeedForward = Extras.FeedForwardTorque;
+		Drive.bFollowLeg = Extras.bFollowLeg && !Transmission->bSlide;
+		Drive.RollRadius = FMath::Max(0.0f, Extras.RollRadiusCm) / 100.0;
 		if (Extras.bSetIntegral)
 		{
 			Drive.Integral = Gains.MaxIntegralTorque > 0.0f ? FMath::Clamp(Extras.Integral, -Gains.MaxIntegralTorque, Gains.MaxIntegralTorque) : Extras.Integral;
@@ -1068,7 +1137,15 @@ void FRammsMujocoActuationBackend::StepDrives(FDriveTable& Table, mjModel_* Mode
 				Moved = 0.0;
 			}
 		}
-		const double Target = Drive.SinceCommand > StaleCommandSeconds ? 0.0 : Moved;
+		double Target = Drive.SinceCommand > StaleCommandSeconds ? 0.0 : Moved;
+		if (Drive.bFollowLeg)
+		{
+			// The wheel's leg moves under the robot: what that turns the wheel by
+			// this step is the loop's to add, here, where it is read as it
+			// happens (a command stale and taken as rest still follows the leg:
+			// the wheel then holds the robot's body still over the ground).
+			Target += LegFollowRate(Model, Data, Drive.DofAdr, Drive.RollRadius);
+		}
 		const int32	 Id = Drive.ActuatorId;
 		const double Gear = Model->actuator_gear[6 * Id];
 		const bool	 bOurs = Table.Stiffened.Contains(Id);
