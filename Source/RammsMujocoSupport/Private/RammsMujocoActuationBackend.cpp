@@ -395,23 +395,24 @@ bool FRammsMujocoActuationBackend::GetGroundSupport(TConstArrayView<FName> Wheel
 	Out = FRammsGroundSupport();
 	Out.MassKg = Read.MassKg;
 	Out.CentreOfMass = Read.CenterOfMass;
+	const auto Fill = [](const FRammsMjBodyContact& Body, FRammsWheelGround& W) {
+		W.bBearing = Body.Contacts > 0 && Body.NormalForceN > 0.0f;
+		W.NormalForceN = Body.NormalForceN;
+		W.Point = Body.Point;
+		W.Friction = Body.Friction;
+		W.Normal = Body.Normal;
+	};
 	for (const FRammsMjBodyContact& Wheel : Read.Wheels)
 	{
-		FRammsWheelGround& W = Out.Wheels.AddDefaulted_GetRef();
-		W.bBearing = Wheel.Contacts > 0 && Wheel.NormalForceN > 0.0f;
-		W.NormalForceN = Wheel.NormalForceN;
-		W.Point = Wheel.Point;
-		W.Friction = Wheel.Friction;
+		Fill(Wheel, Out.Wheels.AddDefaulted_GetRef());
 	}
-	FVector Weighted = FVector::ZeroVector;
+	// Every other body that bears, each with its own surface: the robot's wheels need not stand on one plane.
 	for (const FRammsMjBodyContact& Other : Read.Others)
 	{
-		Out.OtherNormalForceN += Other.NormalForceN;
-		Weighted += Other.Point * Other.NormalForceN;
-	}
-	if (Out.OtherNormalForceN > 0.0f)
-	{
-		Out.OtherPoint = Weighted / Out.OtherNormalForceN;
+		if (Other.Contacts > 0 && Other.NormalForceN > 0.0f)
+		{
+			Fill(Other, Out.Others.AddDefaulted_GetRef());
+		}
 	}
 	return true;
 }

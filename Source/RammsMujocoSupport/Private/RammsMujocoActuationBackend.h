@@ -78,8 +78,8 @@ public:
 	/** The force of the joint's friction-loss constraint in the last step's
 	 *  solve (the brake is that friction, raised), smoothed over a few steps. */
 	virtual bool GetMotorBrakeLoad(FName MotorId, float& OutTorque) const override;
-	/** URammsMjGroundSupportLibrary's reading, the bodies other than the
-	 *  wheels asked about gathered to one force and point. */
+	/** URammsMjGroundSupportLibrary's reading: each wheel asked about and
+	 *  each other body that bears, with the surface it bears on. */
 	virtual bool GetGroundSupport(TConstArrayView<FName> WheelMotors, float WindowSeconds, FRammsGroundSupport& Out) const override;
 	/** Steps the profile in the same pre-step callback, every physics step. */
 	virtual bool SetPositionProfile(FName MotorId, float Target, float MaxVelocity, float MaxAcceleration,
