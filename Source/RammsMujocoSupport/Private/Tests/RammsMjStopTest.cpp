@@ -1,0 +1,479 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+
+// A robot's stop as it is kept in a compiled MuJoCo model (RammsMjActuatorHold.h), on a small model compiled from
+// MJCF and stepped by hand, the stop restored and applied around every mj_step as the backend's pre-step callback
+// does: a loaded arm on a position servo, a loaded axle on a plain motor, and a third joint the "robot" may or may
+// not own. An actuator switched off gives no force whatever its control; one pinned keeps its servo's law and is
+// deaf to its control; a stop brake holds to its figure and slips past it; a brake that does not slip does not
+// creep; power back with the brake's load as the servo's command does not sag (and without it, does); the stop
+// survives a model compiled again; a dead table leaves the model as it was authored; and only the robot's own
+// actuators are touched.
+
+#include "CoreMinimal.h"
+#include "Misc/AutomationTest.h"
+
+#include "RammsMjActuatorHold.h"
+
+#include <mujoco/mujoco.h>
+
+#if WITH_DEV_AUTOMATION_TESTS
+
+namespace RammsMjStopTest
+{
+	using namespace RammsMjHold;
+
+	const char* const ModelXml = R"MJCF(
+<mujoco>
+  <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast"/>
+  <worldbody>
+    <body name="arm" pos="0 0 1">
+      <joint name="shoulder" type="hinge" axis="0 1 0" damping="0.5"/>
+      <geom type="capsule" fromto="0 0 0 0.5 0 0" size="0.03" mass="4"/>
+    </body>
+    <body name="crank" pos="0 1 1">
+      <joint name="axle" type="hinge" axis="0 1 0"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.03" mass="2"/>
+    </body>
+    <body name="forearm" pos="0 2 1">
+      <joint name="elbow" type="hinge" axis="0 1 0" damping="0.5"/>
+      <geom type="capsule" fromto="0 0 0 0.4 0 0" size="0.03" mass="1"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="shoulder_servo" joint="shoulder" kp="2000" kv="60" ctrlrange="-2 2"/>
+    <motor name="axle_motor" joint="axle" ctrlrange="-30 30"/>
+    <position name="elbow_servo" joint="elbow" kp="800" kv="30"/>
+  </actuator>
+</mujoco>
+)MJCF";
+
+	/** The model compiled, with its data; freed with the scope. */
+	struct FCompiled
+	{
+		mjModel* M = nullptr;
+		mjData*	 D = nullptr;
+		int32	 Shoulder = -1, Axle = -1, Elbow = -1;
+		FCompiled()
+		{
+			char	Error[512] = {};
+			mjSpec* Spec = mj_parseXMLString(ModelXml, nullptr, Error, sizeof(Error));
+			if (Spec)
+			{
+				M = mj_compile(Spec, nullptr);
+				mj_deleteSpec(Spec);
+			}
+			if (M)
+			{
+				D = mj_makeData(M);
+				Shoulder = mj_name2id(M, mjOBJ_ACTUATOR, "shoulder_servo");
+				Axle = mj_name2id(M, mjOBJ_ACTUATOR, "axle_motor");
+				Elbow = mj_name2id(M, mjOBJ_ACTUATOR, "elbow_servo");
+			}
+		}
+		~FCompiled()
+		{
+			if (D)
+			{
+				mj_deleteData(D);
+			}
+			if (M)
+			{
+				mj_deleteModel(M);
+			}
+		}
+		bool   IsReady() const { return M && D && Shoulder >= 0 && Axle >= 0 && Elbow >= 0; }
+		double Q(int32 Actuator) const { return D->qpos[M->jnt_qposadr[M->actuator_trnid[2 * Actuator]]]; }
+		double Qd(int32 Actuator) const { return D->qvel[M->jnt_dofadr[M->actuator_trnid[2 * Actuator]]]; }
+	};
+
+	FActuatorStop Named(const TCHAR* Name, EMode Mode, bool bBrake = false, double BrakeTorque = NoSlipBrakeNm, double Command = NAN)
+	{
+		FActuatorStop S;
+		S.Name = Name;
+		S.Mode = Mode;
+		S.bBrake = bBrake;
+		S.BrakeTorque = BrakeTorque;
+		S.Command = Command;
+		return S;
+	}
+
+	/** Steps of the model with the stop kept around each, as the backend's callback keeps it. Write(Step): called
+	 *  after the stop is applied and before the step, as a controller that writes controls itself would be. */
+	void Run(FCompiled& C, FStopSet& Stops, int32 Steps, TConstArrayView<int32> Owned, TFunctionRef<void(int32)> Write, TFunctionRef<void(int32)> After)
+	{
+		for (int32 k = 0; k < Steps; ++k)
+		{
+			Stops.ReadLoads(C.M, C.D);
+			Stops.Restore(C.M);
+			Stops.Apply(C.M, C.D, Owned, /*bAlive=*/true, [&C](int32 Id, double Control) { C.D->ctrl[Id] = Control; });
+			Write(k);
+			mj_step(C.M, C.D);
+			After(k);
+		}
+	}
+} // namespace RammsMjStopTest
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsMjStopOff, "Ramms.MuJoCo.Stop.OffGivesZeroForce", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsMjStopOff::RunTest(const FString& Parameters)
+{
+	using namespace RammsMjStopTest;
+	FCompiled C;
+	if (!C.IsReady())
+	{
+		AddError(TEXT("the model did not compile"));
+		return false;
+	}
+	const int32 All[] = { C.Shoulder, C.Axle, C.Elbow };
+	const auto	Nothing = [](int32) {};
+	FStopSet	Stops;
+	// The servo holding its arm level, the motor holding its crank with what gravity asks.
+	C.D->ctrl[C.Axle] = -2.943;
+	Run(C, Stops, 500, All, Nothing, Nothing);
+	TestTrue(*FString::Printf(TEXT("before: the servo holds the arm (%.4f rad, force %.2f N.m)"), C.Q(C.Shoulder), C.D->actuator_force[C.Shoulder]),
+		FMath::Abs(C.Q(C.Shoulder)) < 0.01 && FMath::Abs(C.D->actuator_force[C.Shoulder]) > 5.0);
+	// Switched off, no brake, and written every step by something that does not know: no force, on any step.
+	Stops.Set({ Named(TEXT("shoulder_servo"), EMode::Off), Named(TEXT("axle_motor"), EMode::Off) }, EMode::None, false, NoSlipBrakeNm, {});
+	double Most = 0.0;
+	Run(
+		C, Stops, 200, All,
+		[&](int32) {
+			C.D->ctrl[C.Shoulder] = 1.0;
+			C.D->ctrl[C.Axle] = 20.0;
+		},
+		[&](int32) { Most = FMath::Max3(Most, FMath::Abs(C.D->actuator_force[C.Shoulder]), FMath::Abs(C.D->actuator_force[C.Axle])); });
+	TestEqual(TEXT("switched off: no actuator force on any step, whatever is written to the controls"), Most, 0.0);
+	TestTrue(*FString::Printf(TEXT("...and the arm and the crank fall (%.2f, %.2f rad)"), C.Q(C.Shoulder), C.Q(C.Axle)), C.Q(C.Shoulder) > 0.1 && C.Q(C.Axle) > 0.1);
+	TestTrue(TEXT("the elbow, not named, is untouched"), C.M->actuator_gainprm[C.Elbow * mjNGAIN] == 800.0);
+	// Lifted: the model as authored again.
+	Stops.Set({}, EMode::None, false, NoSlipBrakeNm, {});
+	Run(C, Stops, 2, All, Nothing, Nothing);
+	TestTrue(TEXT("lifted: the servo's gain and bias are its own again"), C.M->actuator_gainprm[C.Shoulder * mjNGAIN] == 2000.0 && C.M->actuator_biasprm[C.Shoulder * mjNBIAS + 1] == -2000.0 && C.M->actuator_biasprm[C.Shoulder * mjNBIAS + 2] == -60.0 && C.M->actuator_gainprm[C.Axle * mjNGAIN] == 1.0);
+	TestTrue(TEXT("...and nothing is left of the stop"), Stops.IsEmpty());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsMjStopPin, "Ramms.MuJoCo.Stop.PinIgnoresControl", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsMjStopPin::RunTest(const FString& Parameters)
+{
+	using namespace RammsMjStopTest;
+	FCompiled C;
+	if (!C.IsReady())
+	{
+		AddError(TEXT("the model did not compile"));
+		return false;
+	}
+	const int32 All[] = { C.Shoulder, C.Axle, C.Elbow };
+	const auto	Nothing = [](int32) {};
+	FStopSet	Stops;
+	C.D->ctrl[C.Shoulder] = 0.3;
+	Run(C, Stops, 1000, All, Nothing, Nothing);
+	const double Held = C.Q(C.Shoulder);
+	const double Force = C.D->actuator_force[C.Shoulder];
+	// Held where it is commanded now; then written -1 every step, as a controller that does not know would.
+	Stops.Set({ Named(TEXT("shoulder_servo"), EMode::Hold) }, EMode::None, false, NoSlipBrakeNm, {});
+	double Moved = 0.0, ForceOff = 0.0;
+	Run(
+		C, Stops, 1000, All, [&](int32) { C.D->ctrl[C.Shoulder] = -1.0; },
+		[&](int32) {
+			Moved = FMath::Max(Moved, FMath::Abs(C.Q(C.Shoulder) - Held));
+			ForceOff = FMath::Max(ForceOff, FMath::Abs(C.D->actuator_force[C.Shoulder] - Force));
+		});
+	TestTrue(*FString::Printf(TEXT("pinned: the joint does not move whatever is written (%.2e rad)"), Moved), Moved < 1e-5);
+	TestTrue(*FString::Printf(TEXT("...its servo holding as it held (force within %.2e N.m)"), ForceOff), ForceOff < 1e-3);
+	// The same request again every step (as the robot base sends it) keeps what it is pinned at.
+	for (int32 k = 0; k < 50; ++k)
+	{
+		Stops.Set({ Named(TEXT("shoulder_servo"), EMode::Hold) }, EMode::None, false, NoSlipBrakeNm, {});
+		Run(C, Stops, 1, All, [&](int32) { C.D->ctrl[C.Shoulder] = -1.0; }, Nothing);
+	}
+	TestTrue(*FString::Printf(TEXT("sent again every step it stays pinned where it was (%.2e rad off)"), FMath::Abs(C.Q(C.Shoulder) - Held)), FMath::Abs(C.Q(C.Shoulder) - Held) < 1e-5);
+	// Lifted: the control it was pinned at is what it begins with, and nothing steps.
+	Stops.Set({}, EMode::None, false, NoSlipBrakeNm, {});
+	double Stepped = 0.0;
+	Run(C, Stops, 500, All, Nothing, [&](int32) { Stepped = FMath::Max(Stepped, FMath::Abs(C.Q(C.Shoulder) - Held)); });
+	TestTrue(*FString::Printf(TEXT("lifted: it begins with the control it was pinned at (%.3f) and nothing steps (%.2e rad)"), C.D->ctrl[C.Shoulder], Stepped),
+		FMath::IsNearlyEqual(C.D->ctrl[C.Shoulder], 0.3, 1e-9) && Stepped < 1e-5);
+	// Pinned at a place given: it goes there and stays, and a place within its control range only.
+	Stops.Set({ Named(TEXT("shoulder_servo"), EMode::Hold, false, NoSlipBrakeNm, 0.6) }, EMode::None, false, NoSlipBrakeNm, {});
+	Run(C, Stops, 1500, All, [&](int32) { C.D->ctrl[C.Shoulder] = -1.0; }, Nothing);
+	TestTrue(*FString::Printf(TEXT("pinned at a place given, it holds there (%.3f rad for 0.6)"), C.Q(C.Shoulder)), FMath::Abs(C.Q(C.Shoulder) - 0.6) < 0.02);
+	// A plain motor cannot be pinned: asked to be held, it is switched off and braked instead.
+	C.D->ctrl[C.Axle] = 0.0;
+	Stops.Set({ Named(TEXT("axle_motor"), EMode::Hold) }, EMode::None, false, NoSlipBrakeNm, {});
+	const double Axle = C.Q(C.Axle);
+	double		 AxleForce = 0.0;
+	Run(C, Stops, 1000, All, [&](int32) { C.D->ctrl[C.Axle] = 20.0; }, [&](int32) { AxleForce = FMath::Max(AxleForce, FMath::Abs(C.D->actuator_force[C.Axle])); });
+	TestTrue(*FString::Printf(TEXT("a plain motor asked to be held: off and braked where it is (%.2e rad, force %.2e)"), FMath::Abs(C.Q(C.Axle) - Axle), AxleForce),
+		FMath::Abs(C.Q(C.Axle) - Axle) < 1e-3 && AxleForce == 0.0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsMjStopBrake, "Ramms.MuJoCo.Stop.BrakeHoldsToItsFigureAndSlipsPastIt", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsMjStopBrake::RunTest(const FString& Parameters)
+{
+	using namespace RammsMjStopTest;
+	const auto Nothing = [](int32) {};
+	// The crank level, its weight asking 2.94 N.m of whatever holds it.
+	const double Asked = 2.0 * 9.81 * 0.15;
+	{
+		FCompiled C;
+		if (!C.IsReady())
+		{
+			AddError(TEXT("the model did not compile"));
+			return false;
+		}
+		const int32 All[] = { C.Shoulder, C.Axle, C.Elbow };
+		FStopSet	Stops;
+		Stops.Set({ Named(TEXT("axle_motor"), EMode::Off, true, 5.0) }, EMode::None, false, NoSlipBrakeNm, {});
+		Run(C, Stops, 2000, All, Nothing, Nothing);
+		const FActuatorStop* E = Stops.Stops.Find(TEXT("axle_motor"));
+		TestTrue(*FString::Printf(TEXT("a 5 N.m brake holds 2.94 N.m: moved %.2e rad in 4 s"), FMath::Abs(C.Q(C.Axle))), FMath::Abs(C.Q(C.Axle)) < 2e-3);
+		TestTrue(*FString::Printf(TEXT("...and its load is read (%.2f N.m of %.2f)"), E ? E->Load : 0.0, Asked), E && E->bLoadRead && FMath::IsNearlyEqual(FMath::Abs(E->Load), Asked, 0.1 * Asked));
+		// The same brake as a request left closed after the stop (None + brake): still holds, the motor its own again.
+		Stops.Set({ Named(TEXT("axle_motor"), EMode::None, true, 5.0) }, EMode::None, false, NoSlipBrakeNm, {});
+		Run(C, Stops, 1000, All, Nothing, Nothing);
+		TestTrue(*FString::Printf(TEXT("left closed after the stop it still holds (%.2e rad), the motor's gain its own"), FMath::Abs(C.Q(C.Axle))),
+			FMath::Abs(C.Q(C.Axle)) < 3e-3 && C.M->actuator_gainprm[C.Axle * mjNGAIN] == 1.0);
+		// Lifted: the joint's own friction and solver parameters again, and the crank falls.
+		Stops.Set({}, EMode::None, false, NoSlipBrakeNm, {});
+		Run(C, Stops, 300, All, Nothing, Nothing);
+		const int32 Dof = C.M->jnt_dofadr[C.M->actuator_trnid[2 * C.Axle]];
+		TestTrue(*FString::Printf(TEXT("lifted: the joint's friction is its own (%.3f) and the crank falls (%.2f rad)"), C.M->dof_frictionloss[Dof], C.Q(C.Axle)),
+			C.M->dof_frictionloss[Dof] == 0.0 && C.Q(C.Axle) > 0.1);
+	}
+	{
+		FCompiled	C;
+		const int32 All[] = { C.Shoulder, C.Axle, C.Elbow };
+		FStopSet	Stops;
+		Stops.Set({ Named(TEXT("axle_motor"), EMode::Off, true, 1.0) }, EMode::None, false, NoSlipBrakeNm, {});
+		Run(C, Stops, 500, All, Nothing, Nothing);
+		TestTrue(*FString::Printf(TEXT("a 1 N.m brake slips under 2.94 N.m: %.2f rad in 1 s"), C.Q(C.Axle)), C.Q(C.Axle) > 0.2);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsMjStopCreep, "Ramms.MuJoCo.Stop.BrakedJointCreep", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsMjStopCreep::RunTest(const FString& Parameters)
+{
+	using namespace RammsMjStopTest;
+	// A loaded arm switched off and held by a brake that does not slip, for a minute of simulated time: how far it
+	// creeps (the friction constraint is soft), and that it does not chatter.
+	FCompiled C;
+	if (!C.IsReady())
+	{
+		AddError(TEXT("the model did not compile"));
+		return false;
+	}
+	const int32 All[] = { C.Shoulder, C.Axle, C.Elbow };
+	const auto	Nothing = [](int32) {};
+	FStopSet	Stops;
+	C.D->ctrl[C.Axle] = -2.943; // the crank held level by its motor until the brake takes it
+	Run(C, Stops, 1000, All, Nothing, Nothing);
+	const double From = C.Q(C.Shoulder);
+	Stops.Set({ Named(TEXT("shoulder_servo"), EMode::Off, true, NoSlipBrakeNm), Named(TEXT("axle_motor"), EMode::Off, true, 5.0) }, EMode::None, false, NoSlipBrakeNm, {});
+	double		 MostRate = 0.0, Half = 0.0;
+	const double AxleFrom = C.Q(C.Axle);
+	Run(C, Stops, 30000, All, Nothing, [&](int32 k) {
+		if (k > 50)
+		{
+			MostRate = FMath::Max(MostRate, FMath::Abs(C.Qd(C.Shoulder)));
+		}
+		if (k == 14999)
+		{
+			Half = C.Q(C.Shoulder) - From;
+		}
+	});
+	const double Crept = C.Q(C.Shoulder) - From;
+	AddInfo(FString::Printf(TEXT("a no-slip brake under 9.8 N.m for 60 s: crept %.5f deg (%.5f in the first half), fastest %.2e rad/s; the 5 N.m brake under 2.9 N.m: %.5f deg"),
+		FMath::RadiansToDegrees(Crept), FMath::RadiansToDegrees(Half), MostRate, FMath::RadiansToDegrees(C.Q(C.Axle) - AxleFrom)));
+	TestTrue(*FString::Printf(TEXT("a brake that does not slip creeps under 0.05 deg in a minute (%.5f)"), FMath::RadiansToDegrees(Crept)), FMath::Abs(FMath::RadiansToDegrees(Crept)) < 0.05);
+	TestTrue(*FString::Printf(TEXT("...not faster in the second half than the first (%.5f then %.5f deg)"), FMath::RadiansToDegrees(Half), FMath::RadiansToDegrees(Crept - Half)),
+		FMath::Abs(Crept - Half) <= FMath::Abs(Half) + 1e-6);
+	TestTrue(*FString::Printf(TEXT("...and does not chatter (fastest %.2e rad/s)"), MostRate), MostRate < 0.01);
+	TestTrue(*FString::Printf(TEXT("a rated brake inside its figure creeps under 0.5 deg in a minute (%.4f)"), FMath::RadiansToDegrees(C.Q(C.Axle) - AxleFrom)),
+		FMath::Abs(FMath::RadiansToDegrees(C.Q(C.Axle) - AxleFrom)) < 0.5);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsMjStopRestore, "Ramms.MuJoCo.Stop.RestoreDoesNotSag", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsMjStopRestore::RunTest(const FString& Parameters)
+{
+	using namespace RammsMjStopTest;
+	// The arm on its servo stands a little below its command (the load over the servo's stiffness). Power lost: off
+	// and braked. Power back with the command under which the servo carries what the brake carried: the joint does
+	// not step. Given the joint's own reading instead, it sags by that difference -- once per power cycle.
+	const auto	 Nothing = [](int32) {};
+	const double Limit = FMath::DegreesToRadians(0.1);
+	for (const bool bPreload : { true, false })
+	{
+		FCompiled C;
+		if (!C.IsReady())
+		{
+			AddError(TEXT("the model did not compile"));
+			return false;
+		}
+		const int32 All[] = { C.Shoulder, C.Axle, C.Elbow };
+		FStopSet	Stops;
+		C.D->ctrl[C.Shoulder] = 0.2;
+		Run(C, Stops, 1500, All, Nothing, Nothing);
+		const double Stood = C.Q(C.Shoulder);
+		double		 Sagged = 0.0;
+		for (int32 Cycle = 0; Cycle < 10; ++Cycle)
+		{
+			Stops.Set({ Named(TEXT("shoulder_servo"), EMode::Off, true, NoSlipBrakeNm) }, EMode::None, false, NoSlipBrakeNm, {});
+			Run(C, Stops, 500, All, Nothing, Nothing);
+			const FActuatorStop* E = Stops.Stops.Find(TEXT("shoulder_servo"));
+			if (!E || !E->bResumeKnown)
+			{
+				AddError(TEXT("no resume control was worked out"));
+				return false;
+			}
+			const double Resume = bPreload ? E->ResumeCtrl : C.Q(C.Shoulder);
+			if (Cycle == 0)
+			{
+				AddInfo(FString::Printf(TEXT("%s: the brake carries %.2f N.m; the joint at %.5f rad, commanded %.5f before, resumed with %.5f"), bPreload ? TEXT("with the preload") : TEXT("without"),
+					E->Load, C.Q(C.Shoulder), 0.2, Resume));
+			}
+			Stops.Set({ Named(TEXT("shoulder_servo"), EMode::None, false, NoSlipBrakeNm, Resume) }, EMode::None, false, NoSlipBrakeNm, {});
+			Run(C, Stops, 500, All, Nothing, Nothing);
+			Sagged = C.Q(C.Shoulder) - Stood;
+		}
+		if (bPreload)
+		{
+			TestTrue(*FString::Printf(TEXT("ten power cycles with the brake's load as the command: the joint %.4f deg from where it stood"), FMath::RadiansToDegrees(Sagged)),
+				FMath::Abs(Sagged) < Limit);
+			TestTrue(*FString::Printf(TEXT("...and the servo commanded what it was before (%.4f for 0.2)"), C.D->ctrl[C.Shoulder]), FMath::IsNearlyEqual(C.D->ctrl[C.Shoulder], 0.2, 2e-3));
+		}
+		else
+		{
+			TestTrue(*FString::Printf(TEXT("given the joint's reading instead it sags, more each cycle (%.4f deg after ten): the fault the preload is for"), FMath::RadiansToDegrees(Sagged)),
+				FMath::Abs(Sagged) > 2.0 * Limit);
+		}
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsMjStopRecompile, "Ramms.MuJoCo.Stop.StopSurvivesRecompile", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsMjStopRecompile::RunTest(const FString& Parameters)
+{
+	using namespace RammsMjStopTest;
+	const auto Nothing = [](int32) {};
+	FCompiled  First, Second;
+	if (!First.IsReady() || !Second.IsReady())
+	{
+		AddError(TEXT("the model did not compile"));
+		return false;
+	}
+	const int32 All[] = { First.Shoulder, First.Axle, First.Elbow };
+	FStopSet	Stops;
+	Stops.Set({ Named(TEXT("shoulder_servo"), EMode::Off, true, NoSlipBrakeNm), Named(TEXT("axle_motor"), EMode::Off, true, 5.0) }, EMode::Hold, false, NoSlipBrakeNm, {});
+	Run(First, Stops, 200, All, Nothing, Nothing);
+	// The model compiled again (another model, the same names): the stop is in force in it from its first step,
+	// bound again by name; nothing of the old model is written to.
+	double Most = 0.0;
+	Run(Second, Stops, 500, All, [&](int32) { Second.D->ctrl[Second.Shoulder] = 1.0; }, [&](int32) { Most = FMath::Max(Most, FMath::Abs(Second.D->actuator_force[Second.Shoulder])); });
+	TestEqual(TEXT("in the new model the switched-off actuator gives no force"), Most, 0.0);
+	TestTrue(*FString::Printf(TEXT("...its brake holds there (%.2e rad)"), FMath::Abs(Second.Q(Second.Shoulder))), FMath::Abs(Second.Q(Second.Shoulder)) < 1e-3);
+	TestTrue(TEXT("...and the rest of the robot is pinned there"), Second.M->actuator_gainprm[Second.Elbow * mjNGAIN] == 0.0);
+	// A table whose backend has gone: the model as authored, and nothing kept.
+	Stops.Restore(Second.M);
+	Stops.Apply(Second.M, Second.D, TConstArrayView<int32>(), /*bAlive=*/false, [](int32, double) {});
+	const int32 Dof = Second.M->jnt_dofadr[Second.M->actuator_trnid[2 * Second.Shoulder]];
+	TestTrue(TEXT("a dead table leaves the model as authored"), Second.M->actuator_gainprm[Second.Shoulder * mjNGAIN] == 2000.0 && Second.M->actuator_biasprm[Second.Shoulder * mjNBIAS + 1] == -2000.0 && Second.M->actuator_gainprm[Second.Elbow * mjNGAIN] == 800.0 && Second.M->actuator_gainprm[Second.Axle * mjNGAIN] == 1.0 && Second.M->dof_frictionloss[Dof] == 0.0 && Second.M->dof_solimp[Dof * mjNIMP] != BrakeImpedance);
+	TestTrue(TEXT("...and keeps nothing"), Stops.IsEmpty());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsMjStopOwn, "Ramms.MuJoCo.Stop.OnlyOwnActuators", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsMjStopOwn::RunTest(const FString& Parameters)
+{
+	using namespace RammsMjStopTest;
+	const auto Nothing = [](int32) {};
+	FCompiled  C;
+	if (!C.IsReady())
+	{
+		AddError(TEXT("the model did not compile"));
+		return false;
+	}
+	// The robot owns the shoulder and the axle; the elbow is someone else's. Its registry names the axle only.
+	const int32 Owned[] = { C.Shoulder, C.Axle };
+	FStopSet	Stops;
+	C.D->ctrl[C.Shoulder] = 0.1;
+	C.D->ctrl[C.Elbow] = 0.1;
+	Run(C, Stops, 800, Owned, Nothing, Nothing);
+	const double Shoulder = C.Q(C.Shoulder), Elbow = C.Q(C.Elbow);
+	Stops.Set({ Named(TEXT("axle_motor"), EMode::Off, true, 5.0) }, EMode::Hold, false, NoSlipBrakeNm, {});
+	Run(
+		C, Stops, 800, Owned,
+		[&](int32) {
+			C.D->ctrl[C.Shoulder] = -0.5;
+			C.D->ctrl[C.Elbow] = -0.5;
+		},
+		Nothing);
+	TestTrue(*FString::Printf(TEXT("the robot's unnamed actuator is held with the rest (moved %.2e rad)"), FMath::Abs(C.Q(C.Shoulder) - Shoulder)), FMath::Abs(C.Q(C.Shoulder) - Shoulder) < 1e-5);
+	TestTrue(*FString::Printf(TEXT("an actuator it does not own is not touched: it follows its control (%.3f to %.3f rad)"), Elbow, C.Q(C.Elbow)),
+		C.Q(C.Elbow) < Elbow - 0.3 && C.M->actuator_gainprm[C.Elbow * mjNGAIN] == 800.0);
+	// A power loss on the rest of the robot, one of them named free of a brake.
+	FCompiled	D;
+	const int32 All[] = { D.Shoulder, D.Axle, D.Elbow };
+	FStopSet	Loss;
+	Run(D, Loss, 500, All, Nothing, Nothing);
+	const double Braked = D.Q(D.Shoulder);
+	Loss.Set({ Named(TEXT("axle_motor"), EMode::Off, true, 5.0) }, EMode::Off, true, NoSlipBrakeNm, { FString(TEXT("elbow_servo")) });
+	Run(D, Loss, 500, All, Nothing, Nothing);
+	TestTrue(*FString::Printf(TEXT("no power: the rest of the robot is braked where it stands (%.2e rad)"), FMath::Abs(D.Q(D.Shoulder) - Braked)), FMath::Abs(D.Q(D.Shoulder) - Braked) < 1e-3);
+	TestTrue(*FString::Printf(TEXT("...but for the one named without a brake, which falls (%.2f rad)"), D.Q(D.Elbow)), D.Q(D.Elbow) > 0.1);
+	// Power back: every one of them its own again.
+	Loss.Set({}, EMode::None, false, NoSlipBrakeNm, {});
+	Run(D, Loss, 2, All, Nothing, Nothing);
+	TestTrue(TEXT("lifted: every actuator as authored, nothing kept"), D.M->actuator_gainprm[D.Shoulder * mjNGAIN] == 2000.0 && D.M->actuator_gainprm[D.Elbow * mjNGAIN] == 800.0 && Loss.IsEmpty());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsMjStopNoSlip, "Ramms.MuJoCo.Stop.NoSlipBrakeIsThePin", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsMjStopNoSlip::RunTest(const FString& Parameters)
+{
+	using namespace RammsMjStopTest;
+	// Switched off behind a brake that does not slip, an actuator that can be pinned is pinned where it is commanded:
+	// it does not creep at all, it carries its load as it did, nothing steps when the brake opens, and what it resumes
+	// with is what it was pinned at. A plain motor (it cannot be pinned) gets the friction brake at that figure.
+	const auto Nothing = [](int32) {};
+	FCompiled  C;
+	if (!C.IsReady())
+	{
+		AddError(TEXT("the model did not compile"));
+		return false;
+	}
+	const int32 All[] = { C.Shoulder, C.Axle, C.Elbow };
+	FStopSet	Stops;
+	C.D->ctrl[C.Shoulder] = 0.2;
+	C.D->ctrl[C.Axle] = -2.943;
+	Run(C, Stops, 1500, All, Nothing, Nothing);
+	const double  Stood = C.Q(C.Shoulder), Force = C.D->actuator_force[C.Shoulder], Axle = C.Q(C.Axle);
+	FActuatorStop Arm = Named(TEXT("shoulder_servo"), EMode::Off, true, NoSlipBrakeNm);
+	Arm.bNoSlip = true;
+	FActuatorStop Crank = Named(TEXT("axle_motor"), EMode::Off, true, NoSlipBrakeNm);
+	Crank.bNoSlip = true;
+	Stops.Set({ Arm, Crank }, EMode::Off, true, NoSlipBrakeNm, {}, /*bInOthersNoSlip=*/true);
+	double Most = 0.0, AxleForce = 0.0;
+	Run(
+		C, Stops, 15000, All, [&](int32) { C.D->ctrl[C.Shoulder] = -1.0; },
+		[&](int32) {
+			Most = FMath::Max(Most, FMath::Abs(C.Q(C.Shoulder) - Stood));
+			AxleForce = FMath::Max(AxleForce, FMath::Abs(C.D->actuator_force[C.Axle]));
+		});
+	const FActuatorStop* E = Stops.Stops.Find(TEXT("shoulder_servo"));
+	TestTrue(*FString::Printf(TEXT("30 s behind a brake that does not slip: the arm moved %.2e rad"), Most), Most < 1e-6);
+	TestTrue(*FString::Printf(TEXT("...carrying its load as it did (%.2f N.m, %.2f before)"), C.D->actuator_force[C.Shoulder], Force), FMath::IsNearlyEqual(C.D->actuator_force[C.Shoulder], Force, 1e-3));
+	TestTrue(*FString::Printf(TEXT("...and what it resumes with is what it was pinned at (%.4f)"), E ? E->ResumeCtrl : -1.0), E && E->bResumeKnown && FMath::IsNearlyEqual(E->ResumeCtrl, 0.2, 1e-9));
+	TestTrue(*FString::Printf(TEXT("a plain motor is switched off (force %.2e) and friction-braked (moved %.2e rad)"), AxleForce, FMath::Abs(C.Q(C.Axle) - Axle)),
+		AxleForce == 0.0 && FMath::Abs(C.Q(C.Axle) - Axle) < 2e-3);
+	TestTrue(TEXT("the rest of the robot, behind brakes that do not slip, is pinned too"), C.M->actuator_gainprm[C.Elbow * mjNGAIN] == 0.0);
+	Stops.Set({ Named(TEXT("shoulder_servo"), EMode::None, false, NoSlipBrakeNm, E->ResumeCtrl) }, EMode::None, false, NoSlipBrakeNm, {});
+	double Stepped = 0.0;
+	Run(C, Stops, 500, All, Nothing, [&](int32) { Stepped = FMath::Max(Stepped, FMath::Abs(C.Q(C.Shoulder) - Stood)); });
+	TestTrue(*FString::Printf(TEXT("the brake opened: nothing steps (%.2e rad)"), Stepped), Stepped < 1e-5);
+	return true;
+}
+
+#endif // WITH_DEV_AUTOMATION_TESTS

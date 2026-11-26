@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "HAL/CriticalSection.h"
 #include "RammsActuationBackend.h"
+#include "RammsMjActuatorHold.h"
 #include "RammsMotionProfile.h"
 #include "UObject/WeakObjectPtr.h"
 
@@ -111,6 +112,21 @@ public:
 	 *  callback every physics step, and put back once cleared
 	 *  (ramms.mj.TorqueCaps). Not for a servo a stiff speed loop runs. */
 	virtual bool SetMotorTorqueLimit(FName MotorId, float MinTorque, float MaxTorque) override;
+
+	/**
+	 * The robot's stop, kept in the compiled model every physics step
+	 * (RammsMjActuatorHold.h): an actuator switched off has its gain and bias
+	 * zeroed (no force whatever is staged or written to its control, the
+	 * arm's physics-rate controller included); one held is pinned at a
+	 * control; a stop brake is the joint's friction loss raised and made
+	 * hard, a request apart from SetMotorBrake's (a controller releasing its
+	 * own brake does not open it). Every actuator the articulation owns that
+	 * the request does not name takes its Others. While a motor is stopped,
+	 * SetCommand, SetVelocityServo, SetPositionProfile and ReleaseMotor on it
+	 * do nothing.
+	 */
+	virtual bool SetMotorStops(const FRammsStopRequest& Request, TArray<float>* OutHeldAt = nullptr) override;
+	virtual bool GetMotorStopState(FName MotorId, FRammsMotorStopState& Out) const override;
 
 	virtual ~FRammsMujocoActuationBackend() override;
 
@@ -330,6 +346,9 @@ private:
 		 *  were in CappedIn. */
 		TMap<FName, FPhysicsEffort> Efforts;
 		TMap<FName, FPhysicsCap>	Caps;
+		/** The robot's stop (SetMotorStops), and the motors it stops: their commands are refused meanwhile. */
+		RammsMjHold::FStopSet		Stops;
+		TSet<FName>					StoppedMotors;
 		TMap<int32, FCappedRange>	CapOriginal;
 		const mjModel_*				CappedIn = nullptr;
 		AMjArticulation*			Articulation = nullptr;
@@ -339,6 +358,10 @@ private:
 	};
 	mutable TSharedPtr<FDriveTable, ESPMode::ThreadSafe> DriveTable;
 	mutable bool										 bDriveCallbackRegistered = false;
+	/** A motor's actuator by its compiled name, as last resolved: what a stop is kept by across a recompile. */
+	mutable TMap<FName, FString> StopActuatorNames;
+	/** A stop has the motor: nothing else commands it. */
+	bool IsMotorStopped(FName MotorId) const;
 
 	/** The table, made on first use, and the callback that steps it registered
 	 *  with Engine (const: a read of the efforts starts their recording). */

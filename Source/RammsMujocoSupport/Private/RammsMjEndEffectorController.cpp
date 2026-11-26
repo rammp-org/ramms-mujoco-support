@@ -299,6 +299,40 @@ void URammsMjEndEffectorController::ComputeAndApply(mjModel* m, mjData* d, uint8
 			ArmCmd[j] = HomeArmAngles[j];
 	}
 
+	// The robot stopped (its emergency stop, a power loss): what the arm was last commanded, written unchanged.
+	{
+		bool bHeld = false, bCold = false;
+		{
+			FScopeLock Lock(&TargetMutex);
+			bHeld = bStopHeld;
+			bCold = bColdResume && !bStopHeld;
+			if (bCold)
+			{
+				bColdResume = false;
+				bStowRequested = false;
+				bTargetInit = false;
+			}
+		}
+		if (bHeld)
+		{
+			for (int32 j = 0; j < ArmActIds.Num() && j < ArmCmd.Num(); ++j)
+				d->ctrl[ArmActIds[j]] = (mjtNum)ArmCmd[j];
+			return;
+		}
+		if (bCold)
+		{
+			// Power is back: a joint that moved while it had none (one without a brake) is commanded where it
+			// stands; one its brake held keeps the command it had, so its servo takes up the load it carried.
+			bStowing = false;
+			for (int32 j = 0; j < ArmActIds.Num() && j < ArmCmd.Num(); ++j)
+			{
+				const double Now = d->qpos[ArmQposAddr[j]];
+				if (FMath::Abs(ArmCmd[j] - Now) > 0.2)
+					ArmCmd[j] = Now;
+			}
+		}
+	}
+
 	// Stowing: each arm joint to its home angle at StowSpeed, the IK paused, then the target re-seeded there. Every
 	// step it is also read whether the arm is stowed.
 	const bool bHasHome = HomeArmAngles.Num() >= ArmActIds.Num();
@@ -636,4 +670,26 @@ void URammsMjEndEffectorController::HandleSimulationReset()
 	}
 	bSmoothInit = false;
 	GripCtrl = 0.0;
+}
+
+// --- IRammsStopParticipant ----------------------------------------------------
+
+void URammsMjEndEffectorController::OnRobotStopped(ERammsStopCause /*Cause*/)
+{
+	FScopeLock Lock(&TargetMutex);
+	bStopHeld = true;
+	bStowRequested = false;
+}
+
+void URammsMjEndEffectorController::OnRobotPowerRestored()
+{
+	FScopeLock Lock(&TargetMutex);
+	bColdResume = true; // taken up on the first physics step after the stop is left
+}
+
+void URammsMjEndEffectorController::OnRobotStopCleared()
+{
+	FScopeLock Lock(&TargetMutex);
+	bStopHeld = false;
+	bTargetInit = false; // the IK target from the pose the arm is in: one set while stopped is not followed
 }

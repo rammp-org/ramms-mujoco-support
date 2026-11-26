@@ -99,6 +99,8 @@ public:
 		const FRammsVelocityServoExtras& Extras) override;
 	virtual bool GetVelocityDriveIntegral(FName MotorId, float& OutTorque) const override { return Active().GetVelocityDriveIntegral(MotorId, OutTorque); }
 	virtual bool CanFollowLeg(FName MotorId) const override { return Active().CanFollowLeg(MotorId); }
+	virtual bool SetMotorStops(const FRammsStopRequest& Request, TArray<float>* OutHeldAt = nullptr) override { return Active().SetMotorStops(Request, OutHeldAt); }
+	virtual bool GetMotorStopState(FName MotorId, FRammsMotorStopState& Out) const override { return Active().GetMotorStopState(MotorId, Out); }
 	virtual bool GetMotorBrakeLoad(FName MotorId, float& OutTorque) const override { return Active().GetMotorBrakeLoad(MotorId, OutTorque); }
 	virtual bool GetGroundSupport(TConstArrayView<FName> WheelMotors, float WindowSeconds, FRammsGroundSupport& Out) const override
 	{

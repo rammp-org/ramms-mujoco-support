@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "MuJoCo/Controllers/MjArticulationController.h"
+#include "RammsRobotStop.h"
 #include "RammsMjEndEffectorController.generated.h"
 
 class UMjNodeComponent;
@@ -21,7 +22,7 @@ class UMjNodeComponent;
  * the joints between the base and the end effector; the base's actuators keep their own commands.
  */
 UCLASS(ClassGroup = (Ramms), meta = (BlueprintSpawnableComponent))
-class RAMMSMUJOCOSUPPORT_API URammsMjEndEffectorController : public UMjArticulationController
+class RAMMSMUJOCOSUPPORT_API URammsMjEndEffectorController : public UMjArticulationController, public IRammsStopParticipant
 {
 	GENERATED_BODY()
 
@@ -147,6 +148,17 @@ public:
 	virtual void ComputeAndApply(mjModel* m, mjData* d, uint8 Source) override;
 	virtual FString GetKindName() const override { return TEXT("ee_ik"); }
 
+	// --- IRammsStopParticipant: the robot's emergency stop and power loss (RammsRobotStop.h) ---
+	//
+	// This controller writes the arm's controls itself, every physics step. While the robot is stopped it writes
+	// what the arm was last commanded, unchanged: no IK, no stow, and a target set meanwhile is not followed (the
+	// backend holds the joints whatever is written: pinned under an emergency stop, switched off and braked
+	// without power). Afterwards the IK target is taken afresh from the pose the arm is in; after a power loss a
+	// joint that moved while it had no power is commanded where it now stands, and the home pose is not applied.
+	virtual void OnRobotStopped(ERammsStopCause Cause) override;
+	virtual void OnRobotPowerRestored() override;
+	virtual void OnRobotStopCleared() override;
+
 private:
 	/** Articulation reset: drop the target and grip so they re-seed from the reset pose. */
 	UFUNCTION()
@@ -187,6 +199,8 @@ private:
 	double TgtQuat[4] = {1, 0, 0, 0};  // MuJoCo wxyz
 	double GripCtrl = 0.0;
 	bool bTargetInit = false;
+	bool					 bStopHeld = false;		 // the robot is stopped: the last commands written unchanged (under TargetMutex)
+	bool					 bColdResume = false;	 // power came back: the commands taken from where the joints stand, once (under TargetMutex)
 	bool					 bStowRequested = false; // Stow() asked; the physics step takes it up
 	bool					 bStowed = false;		 // the arm at its home pose, as of the last physics step
 
