@@ -476,4 +476,339 @@ bool FRammsMjStopNoSlip::RunTest(const FString& Parameters)
 	return true;
 }
 
+namespace RammsMjStopTest
+{
+	// A second model, for what the first has none of: a servo with a force range pressing its arm against a stop (its
+	// joint's range), and a loaded crank on a servo of its joint's RATE (a wheel on a <velocity> actuator).
+	const char* const PressModelXml = R"MJCF(
+<mujoco>
+  <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast"/>
+  <worldbody>
+    <body name="press" pos="0 0 1">
+      <joint name="press_joint" type="hinge" axis="0 1 0" damping="0.5" range="-0.3 0.3" limited="true"/>
+      <geom type="capsule" fromto="0 0 0 0.5 0 0" size="0.03" mass="1"/>
+    </body>
+    <body name="roller" pos="0 1 1">
+      <joint name="roller_joint" type="hinge" axis="0 1 0"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.03" mass="2"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="press_servo" joint="press_joint" kp="2000" kv="60" ctrlrange="-2 2" forcerange="-200 200"/>
+    <velocity name="roller_rate" joint="roller_joint" kv="40"/>
+  </actuator>
+</mujoco>
+)MJCF";
+
+	struct FPressModel
+	{
+		mjModel* M = nullptr;
+		mjData*	 D = nullptr;
+		int32	 Press = -1, Roller = -1;
+		FPressModel()
+		{
+			char	Error[512] = {};
+			mjSpec* Spec = mj_parseXMLString(PressModelXml, nullptr, Error, sizeof(Error));
+			if (Spec)
+			{
+				M = mj_compile(Spec, nullptr);
+				mj_deleteSpec(Spec);
+			}
+			if (M)
+			{
+				D = mj_makeData(M);
+				Press = mj_name2id(M, mjOBJ_ACTUATOR, "press_servo");
+				Roller = mj_name2id(M, mjOBJ_ACTUATOR, "roller_rate");
+			}
+		}
+		~FPressModel()
+		{
+			if (D)
+			{
+				mj_deleteData(D);
+			}
+			if (M)
+			{
+				mj_deleteModel(M);
+			}
+		}
+		bool   IsReady() const { return M && D && Press >= 0 && Roller >= 0; }
+		double Q(int32 Actuator) const { return D->qpos[M->jnt_qposadr[M->actuator_trnid[2 * Actuator]]]; }
+		/** Steps with the stop kept around each (as Run above). */
+		void Run(FStopSet& Stops, int32 Steps, TFunctionRef<void(int32)> Write, TFunctionRef<void(int32)> After)
+		{
+			const int32 Owned[] = { Press, Roller };
+			for (int32 k = 0; k < Steps; ++k)
+			{
+				Stops.ReadLoads(M, D);
+				Stops.Restore(M);
+				Stops.Apply(M, D, Owned, /*bAlive=*/true, [this](int32 Id, double Control) { D->ctrl[Id] = Control; });
+				Write(k);
+				mj_step(M, D);
+				After(k);
+			}
+		}
+	};
+
+	FActuatorStop NoSlip(const TCHAR* Name)
+	{
+		FActuatorStop S = Named(Name, EMode::Off, true, NoSlipBrakeNm);
+		S.bNoSlip = true;
+		return S;
+	}
+} // namespace RammsMjStopTest
+
+// Catches: a simulated power loss that drives a joint ON to wherever it was commanded, with the motor's whole force
+// -- a brake that does not slip taken as the actuator pinned at its control, not as the joint held where it stands.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsMjStopBrakeWhereItStands, "Ramms.MuJoCo.Stop.ABrakeThatDoesNotSlipHoldsTheJointWhereItStands", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsMjStopBrakeWhereItStands::RunTest(const FString& Parameters)
+{
+	using namespace RammsMjStopTest;
+	const auto Nothing = [](int32) {};
+	{
+		// In the middle of a move: the arm settled at 0.2 rad, told 1.2 in one step, the power lost a hundredth of a
+		// second on with the arm on its way. It stops near where it was; it is not driven on to 1.2.
+		FCompiled C;
+		if (!C.IsReady())
+		{
+			AddError(TEXT("the model did not compile"));
+			return false;
+		}
+		const int32 All[] = { C.Shoulder, C.Axle, C.Elbow };
+		FStopSet	Stops;
+		C.D->ctrl[C.Shoulder] = 0.2;
+		Run(C, Stops, 1500, All, Nothing, Nothing);
+		C.D->ctrl[C.Shoulder] = 1.2;
+		Run(C, Stops, 5, All, Nothing, Nothing);
+		const double At = C.Q(C.Shoulder), Rate = C.Qd(C.Shoulder);
+		Stops.Set({ NoSlip(TEXT("shoulder_servo")) }, EMode::None, false, NoSlipBrakeNm, {});
+		double Furthest = At;
+		Run(C, Stops, 1500, All, Nothing, [&](int32) { Furthest = FMath::Max(Furthest, C.Q(C.Shoulder)); });
+		const FActuatorStop* E = Stops.Stops.Find(TEXT("shoulder_servo"));
+		AddInfo(FString::Printf(TEXT("power lost in a move from 0.2 to 1.2 rad, at %.3f rad and %.2f rad/s: it went on to %.3f at most and rests at %.3f, pinned at %.4f"), At, Rate, Furthest, C.Q(C.Shoulder), E ? E->Pin : -1.0));
+		TestTrue(*FString::Printf(TEXT("(the arm was in the middle of its move: at %.3f rad, %.2f rad/s)"), At, Rate), At > 0.22 && At < 0.9 && Rate > 1.0);
+		TestTrue(*FString::Printf(TEXT("the brake closed: it rests where it stood (%.3f rad, was %.3f)"), C.Q(C.Shoulder), At), FMath::Abs(C.Q(C.Shoulder) - At) < 0.03);
+		TestTrue(*FString::Printf(TEXT("...stopped within what its own motion carries it (%.3f rad at most), not driven on to 1.2"), Furthest), Furthest < At + 0.25 && Furthest < 1.0);
+		TestTrue(TEXT("...and what it resumes with is where it is pinned"), E && E->bResumeKnown && FMath::IsNearlyEqual(E->ResumeCtrl, E->Pin, 1e-9));
+		// Power back on that command: nothing steps.
+		const double Rest = C.Q(C.Shoulder);
+		Stops.Set({ Named(TEXT("shoulder_servo"), EMode::None, false, NoSlipBrakeNm, E->ResumeCtrl) }, EMode::None, false, NoSlipBrakeNm, {});
+		double Stepped = 0.0;
+		Run(C, Stops, 500, All, Nothing, [&](int32) { Stepped = FMath::Max(Stepped, FMath::Abs(C.Q(C.Shoulder) - Rest)); });
+		TestTrue(*FString::Printf(TEXT("power back with that command: nothing steps (%.2e rad)"), Stepped), Stepped < 1e-4);
+	}
+	{
+		// Settled on its command under its load: pinned at that command, as before -- it carries its load as it did.
+		FCompiled	C;
+		const int32 All[] = { C.Shoulder, C.Axle, C.Elbow };
+		FStopSet	Stops;
+		C.D->ctrl[C.Shoulder] = 0.2;
+		Run(C, Stops, 2500, All, Nothing, Nothing);
+		const double Stood = C.Q(C.Shoulder), Force = C.D->actuator_force[C.Shoulder];
+		Stops.Set({ NoSlip(TEXT("shoulder_servo")) }, EMode::None, false, NoSlipBrakeNm, {});
+		Run(C, Stops, 1000, All, Nothing, Nothing);
+		const FActuatorStop* E = Stops.Stops.Find(TEXT("shoulder_servo"));
+		TestTrue(*FString::Printf(TEXT("settled under its load: pinned at its command (%.6f for 0.2), where it stood (%.2e rad off), the load as it was (%.3f N.m, %.3f before)"), E ? E->Pin : -1.0,
+					 FMath::Abs(C.Q(C.Shoulder) - Stood), C.D->actuator_force[C.Shoulder], Force),
+			E && FMath::IsNearlyEqual(E->Pin, 0.2, 1e-5) && FMath::Abs(C.Q(C.Shoulder) - Stood) < 1e-5 && FMath::IsNearlyEqual(C.D->actuator_force[C.Shoulder], Force, 1e-2));
+	}
+	{
+		// Pressing on a stop at a force limit (a load cap in force: 20 N.m of its 200), far short of its command. The
+		// power lost and the limit lifted in the same step: it goes on pressing with what it pressed with, not with
+		// all it has.
+		FPressModel P;
+		if (!P.IsReady())
+		{
+			AddError(TEXT("the second model did not compile"));
+			return false;
+		}
+		FStopSet	 Stops;
+		const double Own[2] = { P.M->actuator_forcerange[2 * P.Press], P.M->actuator_forcerange[2 * P.Press + 1] };
+		P.M->actuator_forcerange[2 * P.Press] = -20.0;
+		P.M->actuator_forcerange[2 * P.Press + 1] = 20.0;
+		P.D->ctrl[P.Press] = -1.0; // up against its range's end at -0.3
+		P.Run(Stops, 1500, Nothing, Nothing);
+		const double Before = P.D->actuator_force[P.Press], Where = P.Q(P.Press);
+		Stops.Set({ NoSlip(TEXT("press_servo")) }, EMode::None, false, NoSlipBrakeNm, {});
+		P.M->actuator_forcerange[2 * P.Press] = Own[0];
+		P.M->actuator_forcerange[2 * P.Press + 1] = Own[1];
+		double Most = 0.0;
+		P.Run(Stops, 1000, Nothing, [&](int32) { Most = FMath::Max(Most, FMath::Abs(P.D->actuator_force[P.Press])); });
+		AddInfo(FString::Printf(TEXT("pressing on a stop at a 20 N.m limit (%.2f N.m, at %.4f rad, told -1.0): the power lost and the limit lifted, it pressed with %.2f N.m at most, at %.4f rad"), Before, Where, Most, P.Q(P.Press)));
+		TestTrue(*FString::Printf(TEXT("(it pressed at its limit: %.2f N.m)"), Before), FMath::IsNearlyEqual(FMath::Abs(Before), 20.0, 0.01));
+		TestTrue(*FString::Printf(TEXT("the power lost, the limit lifted: it presses no harder than it did (%.2f N.m at most, 200 its own)"), Most), Most <= 21.0);
+		TestTrue(*FString::Printf(TEXT("...where it stood (%.2e rad off)"), FMath::Abs(P.Q(P.Press) - Where)), FMath::Abs(P.Q(P.Press) - Where) < 1e-3);
+	}
+	{
+		// The same, held under power within its limit (what an emergency stop asks for a motor whose torque is
+		// limited as it latches: at its command only as far as the limit lets it press where it stands), the limit
+		// lifted in the same step: it presses no harder, it stays where it is, and what it resumes with is where it
+		// is pinned.
+		FPressModel	 P;
+		FStopSet	 Stops;
+		const double Own[2] = { P.M->actuator_forcerange[2 * P.Press], P.M->actuator_forcerange[2 * P.Press + 1] };
+		P.M->actuator_forcerange[2 * P.Press] = -20.0;
+		P.M->actuator_forcerange[2 * P.Press + 1] = 20.0;
+		P.D->ctrl[P.Press] = -1.0;
+		P.Run(Stops, 1500, Nothing, Nothing);
+		const double  Where = P.Q(P.Press);
+		FActuatorStop Standing = Named(TEXT("press_servo"), EMode::Hold, false, NoSlipBrakeNm, -1.0);
+		Standing.PinForceLo = -20.0;
+		Standing.PinForceHi = 20.0;
+		Stops.Set({ Standing }, EMode::None, false, NoSlipBrakeNm, {});
+		P.M->actuator_forcerange[2 * P.Press] = Own[0];
+		P.M->actuator_forcerange[2 * P.Press + 1] = Own[1];
+		double Most = 0.0;
+		P.Run(Stops, 1000, [&](int32) { P.D->ctrl[P.Press] = -1.5; }, [&](int32) { Most = FMath::Max(Most, FMath::Abs(P.D->actuator_force[P.Press])); });
+		const FActuatorStop* E = Stops.Stops.Find(TEXT("press_servo"));
+		TestTrue(*FString::Printf(TEXT("held within its limit, the limit lifted: it presses no harder than it did (%.2f N.m at most), where it stood (%.2e rad off)"), Most, FMath::Abs(P.Q(P.Press) - Where)),
+			Most <= 21.0 && FMath::Abs(P.Q(P.Press) - Where) < 1e-3);
+		TestTrue(*FString::Printf(TEXT("...pinned where it gives that force as it stands (%.4f; told -1.0), which is what it resumes with"), E ? E->Pin : 0.0),
+			E && E->bResumeKnown && FMath::Abs(E->Pin - (Where - 20.0 / 2000.0)) < 2e-3 && FMath::IsNearlyEqual(E->ResumeCtrl, E->Pin, 1e-9));
+		// Asked again every step with the place it was pinned at (as the robot base sends it once the backend has
+		// said), it stays pinned there.
+		const double Pin = E->Pin;
+		for (int32 k = 0; k < 20; ++k)
+		{
+			Stops.Set({ Named(TEXT("press_servo"), EMode::Hold, false, NoSlipBrakeNm, Pin) }, EMode::None, false, NoSlipBrakeNm, {});
+			P.Run(Stops, 1, Nothing, Nothing);
+		}
+		TestTrue(TEXT("...asked again every step, the place stands"), Stops.Stops.Find(TEXT("press_servo")) && Stops.Stops.Find(TEXT("press_servo"))->Pin == Pin);
+		// A limit that is not binding changes nothing: the arm of the first model, settled on its command under
+		// 9.8 N.m, held within 40: pinned at its command, to the bit.
+		{
+			FCompiled	C;
+			const int32 All[] = { C.Shoulder, C.Axle, C.Elbow };
+			FStopSet	Loose;
+			C.D->ctrl[C.Shoulder] = 0.2;
+			RammsMjStopTest::Run(C, Loose, 2000, All, Nothing, Nothing);
+			FActuatorStop Within = Named(TEXT("shoulder_servo"), EMode::Hold, false, NoSlipBrakeNm, 0.2);
+			Within.PinForceLo = -40.0;
+			Within.PinForceHi = 40.0;
+			Loose.Set({ Within }, EMode::None, false, NoSlipBrakeNm, {});
+			RammsMjStopTest::Run(C, Loose, 5, All, Nothing, Nothing);
+			TestTrue(TEXT("a limit that does not bind: held at its command, to the bit"), Loose.Stops.Find(TEXT("shoulder_servo")) && Loose.Stops.Find(TEXT("shoulder_servo"))->Pin == 0.2);
+		}
+		// (Held at its command instead with the limit lifted, it presses with all it has: the fault this is for.)
+		FPressModel Q;
+		FStopSet	AtCommand;
+		Q.M->actuator_forcerange[2 * Q.Press] = -20.0;
+		Q.M->actuator_forcerange[2 * Q.Press + 1] = 20.0;
+		Q.D->ctrl[Q.Press] = -1.0;
+		Q.Run(AtCommand, 1500, Nothing, Nothing);
+		AtCommand.Set({ Named(TEXT("press_servo"), EMode::Hold) }, EMode::None, false, NoSlipBrakeNm, {});
+		Q.M->actuator_forcerange[2 * Q.Press] = Own[0];
+		Q.M->actuator_forcerange[2 * Q.Press + 1] = Own[1];
+		double Hard = 0.0;
+		Q.Run(AtCommand, 200, Nothing, [&](int32) { Hard = FMath::Max(Hard, FMath::Abs(Q.D->actuator_force[Q.Press])); });
+		TestTrue(*FString::Printf(TEXT("(held at its command with the limit lifted it presses with %.0f N.m)"), Hard), Hard > 150.0);
+	}
+	{
+		// The same, held under power (an emergency stop) with the limit left in force: pinned at its command, it
+		// goes on pressing at the limit; what it resumes with is the command under which it gives that force where it
+		// stands, so that with the hold let go and the limit lifted together nothing more is asked of it.
+		FPressModel	 P;
+		FStopSet	 Stops;
+		const double Own[2] = { P.M->actuator_forcerange[2 * P.Press], P.M->actuator_forcerange[2 * P.Press + 1] };
+		P.M->actuator_forcerange[2 * P.Press] = -20.0;
+		P.M->actuator_forcerange[2 * P.Press + 1] = 20.0;
+		P.D->ctrl[P.Press] = -1.0;
+		P.Run(Stops, 1500, Nothing, Nothing);
+		const double Where = P.Q(P.Press);
+		Stops.Set({ Named(TEXT("press_servo"), EMode::Hold) }, EMode::None, false, NoSlipBrakeNm, {});
+		P.Run(Stops, 500, Nothing, Nothing);
+		const FActuatorStop* E = Stops.Stops.Find(TEXT("press_servo"));
+		if (!TestTrue(TEXT("held: pinned at its command, a resume worked out"), E && E->bResumeKnown && FMath::IsNearlyEqual(E->Pin, -1.0, 1e-9)))
+		{
+			return false;
+		}
+		const double Resume = E->ResumeCtrl;
+		TestTrue(*FString::Printf(TEXT("held at the limit: still pressing with it (%.2f N.m)"), P.D->actuator_force[P.Press]), FMath::IsNearlyEqual(FMath::Abs(P.D->actuator_force[P.Press]), 20.0, 0.01));
+		TestTrue(*FString::Printf(TEXT("...and what it resumes with is not its pin but where it gives that force as it stands (%.4f; pinned at -1.0, standing at %.4f)"), Resume, Where),
+			FMath::Abs(Resume - (Where - 20.0 / 2000.0)) < 2e-3);
+		Stops.Set({ Named(TEXT("press_servo"), EMode::None, false, NoSlipBrakeNm, Resume) }, EMode::None, false, NoSlipBrakeNm, {});
+		P.M->actuator_forcerange[2 * P.Press] = Own[0];
+		P.M->actuator_forcerange[2 * P.Press + 1] = Own[1];
+		double Most = 0.0;
+		P.Run(Stops, 1000, Nothing, [&](int32) { Most = FMath::Max(Most, FMath::Abs(P.D->actuator_force[P.Press])); });
+		TestTrue(*FString::Printf(TEXT("the hold let go and the limit lifted together: it presses no harder (%.2f N.m at most)"), Most), Most <= 21.0);
+		// (Let go on its old pin instead, it would press with all it has: the fault the resume is for.)
+		FPressModel Q;
+		FStopSet	Old;
+		Q.D->ctrl[Q.Press] = -1.0;
+		Q.Run(Old, 1500, Nothing, Nothing);
+		TestTrue(*FString::Printf(TEXT("(un-pinned on its old command with no limit it presses with %.0f N.m)"), FMath::Abs(Q.D->actuator_force[Q.Press])), FMath::Abs(Q.D->actuator_force[Q.Press]) > 150.0);
+	}
+	return true;
+}
+
+// Catches: a wheel on a servo of its joint's rate (a <velocity> actuator) given, for its stop brake, the servo
+// pinned at rest -- a damper: no static hold, the wheel creeps under its load, and its motor is not off.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsMjStopRateServoBrake, "Ramms.MuJoCo.Stop.ARateServoIsBrakedNotDamped", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsMjStopRateServoBrake::RunTest(const FString& Parameters)
+{
+	using namespace RammsMjStopTest;
+	const auto	Nothing = [](int32) {};
+	FPressModel P;
+	if (!P.IsReady())
+	{
+		AddError(TEXT("the second model did not compile"));
+		return false;
+	}
+	// The roller's arm level: its weight asks 2.94 N.m of whatever holds it.
+	FStopSet Stops;
+	Stops.Set({ NoSlip(TEXT("roller_rate")) }, EMode::None, false, NoSlipBrakeNm, {});
+	double Most = 0.0;
+	P.Run(Stops, 2500, Nothing, [&](int32) { Most = FMath::Max(Most, FMath::Abs(P.D->actuator_force[P.Roller])); });
+	TestEqual(TEXT("switched off behind a brake that does not slip: its motor gives nothing"), Most, 0.0);
+	TestTrue(*FString::Printf(TEXT("...and the brake holds it where it stands: %.2e rad in 5 s (a damper would let it fall at load / kv: 0.37 rad)"), FMath::Abs(P.Q(P.Roller))), FMath::Abs(P.Q(P.Roller)) < 2e-3);
+	// A brake with a figure under the load slips, as any brake.
+	FPressModel Weak;
+	FStopSet	Rated;
+	Rated.Set({ Named(TEXT("roller_rate"), EMode::Off, true, 1.0) }, EMode::None, false, NoSlipBrakeNm, {});
+	Weak.Run(Rated, 500, Nothing, Nothing);
+	TestTrue(*FString::Printf(TEXT("a 1 N.m brake under 2.94 N.m slips (%.2f rad in 1 s)"), Weak.Q(Weak.Roller)), Weak.Q(Weak.Roller) > 0.2);
+	// Held under power (an emergency stop's Hold on an actuator that is no wheel): a rate servo at rest, as it was.
+	FPressModel Held;
+	FStopSet	Hold;
+	Held.D->ctrl[Held.Roller] = 3.0;
+	Hold.Set({ Named(TEXT("roller_rate"), EMode::Hold) }, EMode::None, false, NoSlipBrakeNm, {});
+	Held.Run(Hold, 50, Nothing, Nothing);
+	const FActuatorStop* E = Hold.Stops.Find(TEXT("roller_rate"));
+	TestTrue(TEXT("held under power, a rate servo is pinned at rest, not at the rate it was asked"), E && E->bPinTaken && E->Pin == 0.0);
+	return true;
+}
+
+// Catches: the same stop asked again with no place given, before the place it was first given has been taken (two
+// askings with no physics step between: a paused simulation, a game tick faster than the physics), losing that place.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsMjStopAskedTwice, "Ramms.MuJoCo.Stop.APlaceGivenStandsUntilItIsTaken", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsMjStopAskedTwice::RunTest(const FString& Parameters)
+{
+	using namespace RammsMjStopTest;
+	const auto Nothing = [](int32) {};
+	FCompiled  C;
+	if (!C.IsReady())
+	{
+		AddError(TEXT("the model did not compile"));
+		return false;
+	}
+	const int32 All[] = { C.Shoulder, C.Axle, C.Elbow };
+	FStopSet	Stops;
+	C.D->ctrl[C.Shoulder] = 0.1;
+	Run(C, Stops, 800, All, Nothing, Nothing);
+	Stops.Set({ Named(TEXT("shoulder_servo"), EMode::Hold, false, NoSlipBrakeNm, 0.6) }, EMode::None, false, NoSlipBrakeNm, {});
+	Stops.Set({ Named(TEXT("shoulder_servo"), EMode::Hold) }, EMode::None, false, NoSlipBrakeNm, {});
+	Run(C, Stops, 1500, All, Nothing, Nothing);
+	const FActuatorStop* E = Stops.Stops.Find(TEXT("shoulder_servo"));
+	TestTrue(*FString::Printf(TEXT("asked again before a step: pinned at the place first given (%.3f for 0.6; its control was 0.1)"), E ? E->Pin : -1.0), E && FMath::IsNearlyEqual(E->Pin, 0.6, 1e-9));
+	// Once taken, asked again with no place it stays; with a new place it moves there.
+	Stops.Set({ Named(TEXT("shoulder_servo"), EMode::Hold) }, EMode::None, false, NoSlipBrakeNm, {});
+	Run(C, Stops, 10, All, Nothing, Nothing);
+	TestTrue(TEXT("taken, and asked again with no place: it stays"), E && FMath::IsNearlyEqual(Stops.Stops.Find(TEXT("shoulder_servo"))->Pin, 0.6, 1e-9));
+	Stops.Set({ Named(TEXT("shoulder_servo"), EMode::Hold, false, NoSlipBrakeNm, 0.3) }, EMode::None, false, NoSlipBrakeNm, {});
+	Run(C, Stops, 10, All, Nothing, Nothing);
+	TestTrue(TEXT("a new place given: pinned there"), FMath::IsNearlyEqual(Stops.Stops.Find(TEXT("shoulder_servo"))->Pin, 0.3, 1e-9));
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

@@ -263,8 +263,10 @@ private:
 	/** What a wheel's leg turns it by this step (rad/s, the joint's sense;
 	 *  FRammsVelocityServoExtras::LegFollowRate): the body the joint at DofAdr
 	 *  hangs from as it turns about the joint's axis, and the joint's own body
-	 *  as it moves over the robot's root body. 0 for a joint that is no hinge,
-	 *  or hangs from the world. */
+	 *  as it moves over the robot's root body, from the joint rates as they
+	 *  stand (RammsMjLegFollow.h). 0 where there is no leg to follow: a joint
+	 *  that is no hinge, one hung from the world or from the robot's body
+	 *  itself, a robot whose body does not float. */
 	static double LegFollowRate(const mjModel_* Model, const mjData_* Data, int32 DofAdr, double RollRadius);
 
 	/** One physics step of a motor's actuator force (GetMotorEffort): the
