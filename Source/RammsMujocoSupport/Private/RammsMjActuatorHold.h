@@ -74,7 +74,8 @@ namespace RammsMjHold
 		bool	bBrake = false;
 		/** What the brake holds against (N.m about the joint; N on a slide). */
 		double BrakeTorque = NoSlipBrakeNm;
-		/** In the actuator's control units. Hold: pin here (NaN: at the control in force as the hold begins).
+		/** In the actuator's control units. Hold: pin here (NaN: at the control in force as the hold begins; one
+		 *  of the Others that holds a position, where its joint stands then, under the load it stands under).
 		 *  None: staged as the stop lifts (NaN: what it was pinned at, else nothing). */
 		double Command = NAN;
 		/** The brake does not slip: where the actuator can be pinned, switched off and braked is the pin (see the
@@ -412,10 +413,15 @@ namespace RammsMjHold
 						{
 							// (A servo of the joint's rate is pinned at rest, not at the rate it was asked for.
 							// A brake's pin: where the joint stands, under the load it stood under in the step
-							// before.)
+							// before. So is the pin of one of the robot's actuators that has no entry of its own
+							// (an arm's joint, a gripper): what commands it -- an IK, a stow -- may lead the joint
+							// by a good way in the middle of a move, and held at that command it would run on to
+							// it after the stop.)
 							const bool bRateServo = E.BiasPrm[1] == 0.0 && E.BiasPrm[2] < 0.0;
+							const bool bWhereItStands = bBrakePin || (E.bOther && E.bHoldsPosition);
 							E.Pin = FMath::IsFinite(E.Command) ? E.Command
-															   : (bBrakePin ? StandingControl(Model, Data, E, StandingForce(Model, Data, E)) : (bRateServo ? 0.0 : Data->ctrl[E.Id]));
+															   : (bWhereItStands ? StandingControl(Model, Data, E, StandingForce(Model, Data, E))
+																				 : (bRateServo ? 0.0 : Data->ctrl[E.Id]));
 							if (!bBrakePin && E.bHoldsPosition && E.PinForceLo < E.PinForceHi)
 							{
 								// Held within a force (a torque limit in force as the hold began): the pin no

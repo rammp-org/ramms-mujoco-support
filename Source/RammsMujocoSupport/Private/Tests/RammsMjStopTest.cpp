@@ -13,6 +13,7 @@
 #include "Misc/AutomationTest.h"
 
 #include "RammsMjActuatorHold.h"
+#include "RammsMjArmLaws.h"
 
 #include <mujoco/mujoco.h>
 
@@ -808,6 +809,91 @@ bool FRammsMjStopAskedTwice::RunTest(const FString& Parameters)
 	Stops.Set({ Named(TEXT("shoulder_servo"), EMode::Hold, false, NoSlipBrakeNm, 0.3) }, EMode::None, false, NoSlipBrakeNm, {});
 	Run(C, Stops, 10, All, Nothing, Nothing);
 	TestTrue(TEXT("a new place given: pinned there"), FMath::IsNearlyEqual(Stops.Stops.Find(TEXT("shoulder_servo"))->Pin, 0.3, 1e-9));
+	return true;
+}
+
+// Catches: one of the robot's actuators with no entry of its own (an arm's joint, which an IK commands ahead of where
+// it is in the middle of a move) held at its command, so that it runs on to it after the stop; and a controller that
+// writes such an actuator itself not finding where the stop pinned it (RammsMjArmLaws.h), so that it steps as the
+// stop lifts.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsMjStopOtherWhereItStands, "Ramms.MuJoCo.Stop.AnActuatorWithoutAnEntryIsHeldWhereItStands", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsMjStopOtherWhereItStands::RunTest(const FString& Parameters)
+{
+	using namespace RammsMjStopTest;
+	const auto Nothing = [](int32) {};
+	// The shoulder driven as an IK drives an arm: its command a long way ahead of where it is (0.2 rad), every step;
+	// stopped in the middle of the move, then written that command every step on. Held as one of the Others (an
+	// emergency stop: the rest of the robot held) or, to compare, as a named entry held with no place given (at the
+	// control in force).
+	const auto Moving = [&](bool bAsOther, double& OutStood, double& OutRunOn, double& OutPin, double& OutStepped, bool& bOutLifted) {
+		FCompiled C;
+		if (!C.IsReady())
+		{
+			return false;
+		}
+		const int32			  All[] = { C.Shoulder, C.Axle, C.Elbow };
+		const int32			  ArmIds[] = { C.Shoulder, C.Elbow };
+		RammsMjArmLaws::FLaws Laws;
+		Laws.Read(C.M, ArmIds);
+		FStopSet Stops;
+		C.D->ctrl[C.Shoulder] = 0.0;
+		Run(C, Stops, 800, All, Nothing, Nothing);
+		Run(C, Stops, 15, All, [&](int32) { C.D->ctrl[C.Shoulder] = C.Q(C.Shoulder) + 0.2; }, Nothing);
+		OutStood = C.Q(C.Shoulder);
+		const double Lead = C.Q(C.Shoulder) + 0.2;
+		if (bAsOther)
+		{
+			Stops.Set({}, EMode::Hold, false, NoSlipBrakeNm, {});
+		}
+		else
+		{
+			Stops.Set({ Named(TEXT("shoulder_servo"), EMode::Hold) }, EMode::None, false, NoSlipBrakeNm, {});
+		}
+		OutRunOn = 0.0;
+		OutPin = NAN;
+		Run(
+			C, Stops, 1500, All,
+			[&](int32 k) {
+				if (k == 0)
+				{
+					Laws.PinnedAt(C.M, C.Shoulder, 0, OutPin); // (what a controller reads back, in the step the hold is first in force)
+				}
+				C.D->ctrl[C.Shoulder] = Lead;
+			},
+			[&](int32) { OutRunOn = FMath::Max(OutRunOn, FMath::Abs(C.Q(C.Shoulder) - OutStood)); });
+		// Lifted, the controller writing what it read back: nothing steps.
+		const double Held = C.Q(C.Shoulder);
+		Stops.Set({}, EMode::None, false, NoSlipBrakeNm, {});
+		OutStepped = 0.0;
+		bOutLifted = true;
+		const double Pin = OutPin;
+		Run(
+			C, Stops, 800, All,
+			[&](int32 k) {
+				double Unused = 0.0;
+				if (k == 0)
+				{
+					bOutLifted = !Laws.PinnedAt(C.M, C.Shoulder, 0, Unused);
+				}
+				C.D->ctrl[C.Shoulder] = Pin;
+			},
+			[&](int32) { OutStepped = FMath::Max(OutStepped, FMath::Abs(C.Q(C.Shoulder) - Held)); });
+		return true;
+	};
+	double StoodO = 0.0, RunOnO = 0.0, PinO = 0.0, SteppedO = 0.0, StoodN = 0.0, RunOnN = 0.0, PinN = 0.0, SteppedN = 0.0;
+	bool   bLiftedO = false, bLiftedN = false;
+	if (!Moving(true, StoodO, RunOnO, PinO, SteppedO, bLiftedO) || !Moving(false, StoodN, RunOnN, PinN, SteppedN, bLiftedN))
+	{
+		AddError(TEXT("the model did not compile"));
+		return false;
+	}
+	AddInfo(FString::Printf(TEXT("stopped moving at %.3f rad: held as one of the Others it went on %.4f rad; held at its command %.4f"), StoodO, RunOnO, RunOnN));
+	TestTrue(*FString::Printf(TEXT("before: in the middle of its move (%.3f rad)"), StoodO), StoodO > 0.05 && StoodO < 1.0);
+	TestTrue(*FString::Printf(TEXT("a named entry held with no place runs on to its command (%.4f rad)"), RunOnN), RunOnN > 0.15);
+	TestTrue(*FString::Printf(TEXT("one of the Others is held where it stood, not run on to its command (%.4f rad; at its command %.4f)"), RunOnO, RunOnN), RunOnO < 0.5 * RunOnN && RunOnO < 0.08);
+	TestTrue(*FString::Printf(TEXT("a controller reads the pin from the model (%.4f)"), PinO), FMath::IsFinite(PinO));
+	TestTrue(TEXT("lifted: the model no longer reads as pinned"), bLiftedO && bLiftedN);
+	TestTrue(*FString::Printf(TEXT("lifted and commanded at the pin read back: nothing steps (%.2e rad)"), SteppedO), SteppedO < 1e-4);
 	return true;
 }
 
