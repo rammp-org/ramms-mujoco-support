@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "RammsMjEndEffectorController.h"
+#include "RammsMjArmLaws.h"
 #include "MuJoCo/Core/MjArticulation.h"
 #include "MuJoCo/Elements/MjBody.h"
 #include "GameFramework/Actor.h"
@@ -169,6 +170,23 @@ void URammsMjEndEffectorController::Bind(mjModel* m, mjData* d, const TMap<int32
 	for (const int32 Id : ArmActIds)
 		ArmCmd.Add(d->ctrl[Id]);
 	bStowing = false;
+	{
+		// The laws as compiled: a stop's pin is read from the model against them (RammsMjArmLaws.h).
+		RammsMjArmLaws::FLaws Laws;
+		Laws.Read(m, ArmActIds);
+		ArmGain = MoveTemp(Laws.Gain);
+		ArmBias0 = MoveTemp(Laws.Bias0);
+		ArmBias1 = MoveTemp(Laws.Bias1);
+		RammsMjArmLaws::FLaws Grip;
+		if (GripActId >= 0 && GripActId < m->nu)
+		{
+			const int32 GripIds[1] = { GripActId };
+			Grip.Read(m, GripIds);
+		}
+		GripGain = MoveTemp(Grip.Gain);
+		GripBias0 = MoveTemp(Grip.Bias0);
+		GripBias1 = MoveTemp(Grip.Bias1);
+	}
 
 	// Base frame = what carries the arm. Mounted on a robot (its root under another body): that body, so the
 	// target rides it -- a seat that moves on the chassis included (held in the chassis frame instead, a seat
@@ -299,6 +317,73 @@ void URammsMjEndEffectorController::ComputeAndApply(mjModel* m, mjData* d, uint8
 			ArmCmd[j] = HomeArmAngles[j];
 	}
 
+	// The robot stopped (its emergency stop, a power loss): the backend holds every joint where it stood; that is
+	// this controller's command too, written unchanged. A stow under way ends here.
+	bool   bWaitingForAsk = false;
+	double WaitGrip = 0.0;
+	{
+		bool bHeld = false, bCold = false;
+		{
+			FScopeLock Lock(&TargetMutex);
+			bHeld = bStopHeld;
+			bCold = bColdResume && !bStopHeld;
+			if (bCold)
+			{
+				bColdResume = false;
+				bStowRequested = false;
+				bTargetInit = false;
+			}
+		}
+		if (bHeld)
+		{
+			bStowing = false;
+			RammsMjArmLaws::FLaws Laws;
+			Laws.Gain = ArmGain;
+			Laws.Bias0 = ArmBias0;
+			Laws.Bias1 = ArmBias1;
+			for (int32 j = 0; j < ArmActIds.Num() && j < ArmCmd.Num(); ++j)
+			{
+				// What holds it where it stands, begun from as the stop lifts; a joint the stop leaves free (switched off
+				// with no power-off brake), where it stands -- not the command it had before the stop, a move ahead of it,
+				// which it would be driven back to as the power comes back. (Neither, its law as authored again: the stop
+				// lifting in this step, its command what held it.)
+				double Pin = 0.0;
+				if (Laws.PinnedAt(m, ArmActIds[j], j, Pin) || (Laws.IsSwitchedOff(m, ArmActIds[j], j) && Laws.RestingAt(m, d, ArmActIds[j], j, Pin)))
+					ArmCmd[j] = Pin;
+				d->ctrl[ArmActIds[j]] = (mjtNum)ArmCmd[j];
+			}
+			// The gripper alike: held where the stop holds it (or where it stands, left free), and that is its grip from
+			// here, until a grip is asked after the stop -- not the grip it was closing to as the stop latched.
+			if (GripActId >= 0 && GripActId < m->nu)
+			{
+				RammsMjArmLaws::FLaws Grip;
+				Grip.Gain = GripGain;
+				Grip.Bias0 = GripBias0;
+				Grip.Bias1 = GripBias1;
+				double	   GripPin = 0.0;
+				FScopeLock Lock(&TargetMutex);
+				if (Grip.PinnedAt(m, GripActId, 0, GripPin) || (Grip.IsSwitchedOff(m, GripActId, 0) && Grip.RestingAt(m, d, GripActId, 0, GripPin)))
+				{
+					GripCtrl = GripPin;
+				}
+				d->ctrl[GripActId] = (mjtNum)GripCtrl;
+			}
+			return;
+		}
+		if (bCold)
+		{
+			// Power is back: a joint that moved while it had none (one without a brake) is commanded where it
+			// stands; one its brake held keeps the command it had, so its servo takes up the load it carried.
+			bStowing = false;
+			for (int32 j = 0; j < ArmActIds.Num() && j < ArmCmd.Num(); ++j)
+			{
+				const double Now = d->qpos[ArmQposAddr[j]];
+				if (FMath::Abs(ArmCmd[j] - Now) > 0.2)
+					ArmCmd[j] = Now;
+			}
+		}
+	}
+
 	// Stowing: each arm joint to its home angle at StowSpeed, the IK paused, then the target re-seeded there. Every
 	// step it is also read whether the arm is stowed.
 	const bool bHasHome = HomeArmAngles.Num() >= ArmActIds.Num();
@@ -313,7 +398,12 @@ void URammsMjEndEffectorController::ComputeAndApply(mjModel* m, mjData* d, uint8
 		bStowRequested = false;
 		bStowed = bAtHome;
 		StowGrip = GripCtrl;
+		// (Read again under the same lock as the stow: a Stow() since the read above is an ask to move.)
+		bWaitingForAsk = bHoldUntilAsked && !bStopHeld;
+		WaitGrip = GripCtrl;
 	}
+	if (bWaitingForAsk)
+		bStowing = false; // (asked to move by nothing yet: held, below)
 	if (bStowing)
 	{
 		const double MaxStep = (double)StowSpeed * m->opt.timestep;
@@ -413,6 +503,17 @@ void URammsMjEndEffectorController::ComputeAndApply(mjModel* m, mjData* d, uint8
 		--BaseInitStepsLeft;
 	}
 
+	if (bWaitingForAsk)
+	{
+		// After the stop: exactly where it was held (nothing steps as the pin lets go), until asked to move. (The
+		// mount it rides is followed above as ever.)
+		for (int32 j = 0; j < ArmActIds.Num() && j < ArmCmd.Num(); ++j)
+			d->ctrl[ArmActIds[j]] = (mjtNum)ArmCmd[j];
+		if (GripActId >= 0 && GripActId < m->nu)
+			d->ctrl[GripActId] = (mjtNum)WaitGrip;
+		return;
+	}
+
 	const mjtNum* sp = d->site_xpos + 3 * EeSiteId;
 	const mjtNum* sm = d->site_xmat + 9 * EeSiteId;
 	double curQuat[4];
@@ -450,6 +551,14 @@ void URammsMjEndEffectorController::ComputeAndApply(mjModel* m, mjData* d, uint8
 				TgtQuat[0] = curQuat[0]; TgtQuat[1] = curQuat[1]; TgtQuat[2] = curQuat[2]; TgtQuat[3] = curQuat[3];
 			}
 			bTargetInit = true;
+			if (bPendingPosition)
+			{
+				// (A position asked for after a stop: the orientation as seeded, the position as asked.)
+				TgtPos[0] = PendingPos[0];
+				TgtPos[1] = PendingPos[1];
+				TgtPos[2] = PendingPos[2];
+				bPendingPosition = false;
+			}
 		}
 		tpos[0] = TgtPos[0]; tpos[1] = TgtPos[1]; tpos[2] = TgtPos[2];
 		tquat[0] = TgtQuat[0]; tquat[1] = TgtQuat[1]; tquat[2] = TgtQuat[2]; tquat[3] = TgtQuat[3];
@@ -548,6 +657,20 @@ void URammsMjEndEffectorController::ComputeAndApply(mjModel* m, mjData* d, uint8
 void URammsMjEndEffectorController::SetTargetPosition(FVector PosMeters)
 {
 	FScopeLock Lock(&TargetMutex);
+	if (bStopHeld)
+		return; // the robot is stopped: nothing new is followed
+	if (bHoldUntilAsked && !bTargetInit)
+	{
+		// Asked to move after a stop, with no target seeded yet: the orientation from the pose the arm is in, on the
+		// next step, and the position asked for from there.
+		bHoldUntilAsked = false;
+		bPendingPosition = true;
+		PendingPos[0] = PosMeters.X;
+		PendingPos[1] = PosMeters.Y;
+		PendingPos[2] = PosMeters.Z;
+		return;
+	}
+	bHoldUntilAsked = false;
 	TgtPos[0] = PosMeters.X; TgtPos[1] = PosMeters.Y; TgtPos[2] = PosMeters.Z;
 	bTargetInit = true;
 }
@@ -555,6 +678,16 @@ void URammsMjEndEffectorController::SetTargetPosition(FVector PosMeters)
 void URammsMjEndEffectorController::MoveTargetBy(FVector DeltaMeters, FRotator DeltaRotDeg, bool bLocalFrame)
 {
 	FScopeLock Lock(&TargetMutex);
+	if (bStopHeld)
+		return; // the robot is stopped: nothing new is followed
+	if (bHoldUntilAsked)
+	{
+		// The first move asked for after a stop: the target from the pose the arm stands in, seeded on the next step;
+		// the moves from then on take it from there.
+		bHoldUntilAsked = false;
+		bTargetInit = false;
+		return;
+	}
 	if (!bTargetInit)
 		return;  // wait for the physics step to seed from the current EE pose
 
@@ -595,12 +728,23 @@ void URammsMjEndEffectorController::SetGrip(float Value01)
 {
 	const float v = FMath::Clamp(Value01, 0.0f, 1.0f);
 	FScopeLock Lock(&TargetMutex);
+	if (bStopHeld)
+	{
+		return; // the robot is stopped: the gripper is held where it stands, and a grip asked now is not taken
+	}
 	GripCtrl = FMath::Lerp(GripCtrlRange.X, GripCtrlRange.Y, v);
+}
+
+bool URammsMjEndEffectorController::IsStopHeld() const
+{
+	FScopeLock Lock(&TargetMutex);
+	return bStopHeld;
 }
 
 void URammsMjEndEffectorController::ResyncTargetToCurrentPose()
 {
 	FScopeLock Lock(&TargetMutex);
+	bHoldUntilAsked = false;
 	bTargetInit = false;  // re-seeded from the live EE pose on the next physics step
 }
 
@@ -613,6 +757,9 @@ bool URammsMjEndEffectorController::IsTargetInitialized() const
 void URammsMjEndEffectorController::Stow()
 {
 	FScopeLock Lock(&TargetMutex);
+	if (bStopHeld)
+		return; // the robot is stopped: asked again once it is not
+	bHoldUntilAsked = false;
 	bStowRequested = true; // taken up by the next physics step
 }
 
@@ -629,6 +776,10 @@ void URammsMjEndEffectorController::HandleSimulationReset()
 	{
 		FScopeLock Lock(&TargetMutex);
 		bTargetInit = false;
+		bHoldUntilAsked = false;
+		bPendingPosition = false;
+		// (Reset under a stop: the stop clears with the reset, and the arm is at its start, not where it was held.)
+		bResetSinceStop = true;
 	}
 	{
 		FScopeLock Lock(&BaseGoalMutex);
@@ -636,4 +787,35 @@ void URammsMjEndEffectorController::HandleSimulationReset()
 	}
 	bSmoothInit = false;
 	GripCtrl = 0.0;
+}
+
+// --- IRammsStopParticipant ----------------------------------------------------
+
+void URammsMjEndEffectorController::OnRobotStopped(ERammsStopCause /*Cause*/)
+{
+	FScopeLock Lock(&TargetMutex);
+	bStopHeld = true;
+	// A stow asked or under way ends where the stop finds the arm (the physics step ends one under way): it is not
+	// taken up again afterwards.
+	bStowRequested = false;
+	bPendingPosition = false;
+	bResetSinceStop = false;
+}
+
+void URammsMjEndEffectorController::OnRobotPowerRestored()
+{
+	FScopeLock Lock(&TargetMutex);
+	bColdResume = true; // taken up on the first physics step after the stop is left
+}
+
+void URammsMjEndEffectorController::OnRobotStopCleared()
+{
+	FScopeLock Lock(&TargetMutex);
+	bStopHeld = false;
+	// The arm stays on the commands the stop held it at until it is asked to move (then the IK target from the pose it
+	// is in): re-seeded here, the IK would let a loaded joint sag by its servo's offset, a step nobody asked for.
+	// (Not after a simulation reset: the arm is back at its start, and is driven from there as ever.)
+	bHoldUntilAsked = !bResetSinceStop;
+	bResetSinceStop = false;
+	bTargetInit = false;
 }

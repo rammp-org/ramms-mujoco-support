@@ -27,6 +27,15 @@ struct RAMMSMUJOCOSUPPORT_API FRammsMjBodyContact
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Ramms|Ground Support")
 	float NormalForceN = 0.0f;
 
+	/** Its contacts' sliding friction coefficient, weighted by their normal force (0 where it bears nothing). */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Ramms|Ground Support")
+	float Friction = 0.0f;
+
+	/** The surface it bears on: its contacts' normals (out of the surface, towards the robot), weighted by their
+	 *  normal force (and time, over a window), a unit vector; zero where it bears nothing. */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Ramms|Ground Support")
+	FVector Normal = FVector::ZeroVector;
+
 	/** How many contacts bear (MuJoCo's, each with a normal force over zero), the most in any one step of the
 	 *  window; 0 for a wheel off the ground throughout. */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Ramms|Ground Support")

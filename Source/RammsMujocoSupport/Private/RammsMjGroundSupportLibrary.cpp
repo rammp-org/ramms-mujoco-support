@@ -22,6 +22,8 @@ namespace
 		int32  Slot = 0;
 		double Force = 0.0;						// the step's contacts on it together (N)
 		double Weighted[3] = { 0.0, 0.0, 0.0 }; // their points (MuJoCo world, m) weighted by their force
+		double Friction = 0.0;					// their sliding friction coefficients, weighted likewise
+		double Normal[3] = { 0.0, 0.0, 0.0 };	// their normals (MuJoCo world, out of what it bears on), weighted likewise
 		int32  Contacts = 0;
 	};
 
@@ -101,11 +103,16 @@ namespace
 			const int32 Body = bOn0 ? B0 : B1;
 			const int32 Wheel = WheelOf(Body);
 			FStepLoad&	L = LoadOn(Wheel != INDEX_NONE ? Wheel : -1 - Body);
+			// (A contact's normal runs from its first geom to its second: out of the surface where the robot's
+			// body is the second, into it where it is the first.)
+			const double Side = bOn0 ? -1.0 : 1.0;
 			for (int32 k = 0; k < 3; ++k)
 			{
 				L.Weighted[k] += C.pos[k] * Force[0];
+				L.Normal[k] += Side * C.frame[k] * Force[0];
 			}
 			L.Force += Force[0];
+			L.Friction += C.friction[0] * Force[0];
 			++L.Contacts;
 		}
 	}
@@ -157,14 +164,18 @@ namespace
 		double Impulse = 0.0;
 		double Weighted[3] = { 0.0, 0.0, 0.0 };
 		double Bearing = 0.0;
+		double Friction = 0.0;
+		double Normal[3] = { 0.0, 0.0, 0.0 };
 		int32  Contacts = 0;
 
 		void Add(const FStepLoad& L, double Dt)
 		{
 			Impulse += L.Force * Dt;
+			Friction += L.Friction * Dt;
 			for (int32 k = 0; k < 3; ++k)
 			{
 				Weighted[k] += L.Weighted[k] * Dt;
+				Normal[k] += L.Normal[k] * Dt;
 			}
 			Bearing += Dt;
 			Contacts = FMath::Max(Contacts, L.Contacts);
@@ -179,6 +190,8 @@ namespace
 			{
 				const double Mean[3] = { Weighted[0] / Impulse, Weighted[1] / Impulse, Weighted[2] / Impulse };
 				Out.Point = URLabAxisConv::MjPositionToUe(Mean);
+				Out.Friction = static_cast<float>(Friction / Impulse);
+				Out.Normal = URLabAxisConv::MjDirectionToUe(Normal).GetSafeNormal();
 			}
 		}
 	};

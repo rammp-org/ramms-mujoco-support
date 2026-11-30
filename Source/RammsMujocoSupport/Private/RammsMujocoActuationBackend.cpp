@@ -1,6 +1,8 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "RammsMujocoActuationBackend.h"
+#include "RammsMjGroundSupportLibrary.h"
+#include "RammsMjLegFollow.h"
 #include "RammsRobotBaseComponent.h"
 #include "MuJoCo/Core/AMjManager.h"
 #include "MuJoCo/Core/MjArticulation.h"
@@ -186,6 +188,10 @@ const FRammsMujocoActuationBackend::FTransmission* FRammsMujocoActuationBackend:
 
 void FRammsMujocoActuationBackend::SetCommand(FName MotorId, float Value)
 {
+	if (IsMotorStopped(MotorId))
+	{
+		return;
+	}
 	// A command staged directly wins over a profile, which would otherwise
 	// stage over it from the physics thread every step.
 	ClearPositionProfile(MotorId);
@@ -234,6 +240,12 @@ float FRammsMujocoActuationBackend::GetVelocity(FName MotorId) const
 	return Trn->bSlide ? Vel * 100.0f : Vel;
 }
 
+bool FRammsMujocoActuationBackend::IsMotorLinear(FName MotorId) const
+{
+	const FTransmission* Trn = ResolveTransmission(MotorId);
+	return Trn && Trn->bSlide;
+}
+
 bool FRammsMujocoActuationBackend::ReleaseMotor(FName MotorId)
 {
 	// A MuJoCo actuator has no off switch: its ctrl is applied every step. So
@@ -246,6 +258,10 @@ bool FRammsMujocoActuationBackend::ReleaseMotor(FName MotorId)
 	//    actuator LENGTH — gear- and transmission-aware — not the joint qpos.
 	//  - <velocity> (bias kv only):  ctrl 0 would BRAKE the joint     -> false
 	//  - anything with actuator dynamics (intvelocity, general):      -> false
+	if (IsMotorStopped(MotorId))
+	{
+		return false;
+	}
 	ClearPositionProfile(MotorId);
 	UMjNodeComponent* Actuator = ResolveActuator(MotorId);
 	if (!Actuator)
@@ -338,11 +354,108 @@ FRammsMujocoActuationBackend::~FRammsMujocoActuationBackend()
 			Pair.Value.bRemove = true;
 		}
 		DriveTable->Efforts.Reset();
+		// (The stop: what its last step wrote is put back by the callback, and it is forgotten there.)
+		DriveTable->StoppedMotors.Reset();
 	}
 }
 
 bool FRammsMujocoActuationBackend::SetVelocityDrive(FName MotorId, float TargetRate, const FRammsVelocityGains& Gains,
 	float TorqueMin, float TorqueMax)
+{
+	return SetVelocityServo(MotorId, TargetRate, Gains, TorqueMin, TorqueMax, FRammsVelocityServoExtras());
+}
+
+bool FRammsMujocoActuationBackend::GetVelocityDriveIntegral(FName MotorId, float& OutTorque) const
+{
+	if (!DriveTable)
+	{
+		return false;
+	}
+	FScopeLock			 Lock(&DriveTable->Lock);
+	const FPhysicsDrive* Drive = DriveTable->Drives.Find(MotorId);
+	if (!Drive)
+	{
+		return false;
+	}
+	OutTorque = static_cast<float>(Drive->Integral);
+	return true;
+}
+
+bool FRammsMujocoActuationBackend::CanFollowLeg(FName MotorId) const
+{
+	UMjPhysicsEngine* Engine = nullptr;
+	const mjModel*	  Model = nullptr;
+	int32			  Id = INDEX_NONE;
+	if (!ResolveJointActuator(MotorId, Engine, Model, Id))
+	{
+		return false; // not compiled yet, or no joint to follow
+	}
+	// (A hinge on a link of a robot whose body floats: RammsMjLegFollow::Bodies says what else is no leg.)
+	int32 Wheel = INDEX_NONE, Carrier = INDEX_NONE, Root = INDEX_NONE;
+	return RammsMjLegFollow::Bodies(Model, Model->actuator_trnid[2 * Id], Wheel, Carrier, Root);
+}
+
+double FRammsMujocoActuationBackend::LegFollowRate(const mjModel* Model, const mjData* Data, int32 DofAdr, double RollRadius)
+{
+	// (RammsMjLegFollow.h: the bodies' velocities summed afresh from this step's joint rates.)
+	return RammsMjLegFollow::Rate(Model, Data, DofAdr, RollRadius);
+}
+
+bool FRammsMujocoActuationBackend::GetMotorBrakeLoad(FName MotorId, float& OutTorque) const
+{
+	if (!DriveTable)
+	{
+		return false;
+	}
+	FScopeLock			 Lock(&DriveTable->Lock);
+	const FPhysicsBrake* Brake = DriveTable->Brakes.Find(MotorId);
+	if (!Brake || !Brake->bEngaged || !Brake->bLoadRead)
+	{
+		return false;
+	}
+	OutTorque = static_cast<float>(Brake->Load);
+	return true;
+}
+
+bool FRammsMujocoActuationBackend::GetGroundSupport(TConstArrayView<FName> WheelMotors, float WindowSeconds, FRammsGroundSupport& Out) const
+{
+	const URammsRobotBaseComponent* Base = BaseComponent.Get();
+	if (!Base)
+	{
+		return false;
+	}
+	const FRammsMjGroundSupport Read = URammsMjGroundSupportLibrary::GetGroundSupport(Base, TArray<FName>(WheelMotors), WindowSeconds);
+	if (!Read.bValid || Read.Wheels.Num() != WheelMotors.Num())
+	{
+		return false;
+	}
+	Out = FRammsGroundSupport();
+	Out.MassKg = Read.MassKg;
+	Out.CentreOfMass = Read.CenterOfMass;
+	const auto Fill = [](const FRammsMjBodyContact& Body, FRammsWheelGround& W) {
+		W.bBearing = Body.Contacts > 0 && Body.NormalForceN > 0.0f;
+		W.NormalForceN = Body.NormalForceN;
+		W.Point = Body.Point;
+		W.Friction = Body.Friction;
+		W.Normal = Body.Normal;
+	};
+	for (const FRammsMjBodyContact& Wheel : Read.Wheels)
+	{
+		Fill(Wheel, Out.Wheels.AddDefaulted_GetRef());
+	}
+	// Every other body that bears, each with its own surface: the robot's wheels need not stand on one plane.
+	for (const FRammsMjBodyContact& Other : Read.Others)
+	{
+		if (Other.Contacts > 0 && Other.NormalForceN > 0.0f)
+		{
+			Fill(Other, Out.Others.AddDefaulted_GetRef());
+		}
+	}
+	return true;
+}
+
+bool FRammsMujocoActuationBackend::SetVelocityServo(FName MotorId, float TargetRate, const FRammsVelocityGains& Gains, float TorqueMin, float TorqueMax,
+	const FRammsVelocityServoExtras& Extras)
 {
 	// False hands the loop back to the base, which then commands the motor once
 	// per tick. A loop this backend was already running would otherwise stay in
@@ -352,6 +465,10 @@ bool FRammsMujocoActuationBackend::SetVelocityDrive(FName MotorId, float TargetR
 		ClearVelocityDrive(MotorId);
 		return false;
 	};
+	if (IsMotorStopped(MotorId))
+	{
+		return false;
+	}
 	UMjNodeComponent*	 Actuator = ResolveActuator(MotorId);
 	const FTransmission* Transmission = ResolveTransmission(MotorId);
 	if (!Actuator || !Transmission || !Articulation.IsValid())
@@ -393,8 +510,10 @@ bool FRammsMujocoActuationBackend::SetVelocityDrive(FName MotorId, float TargetR
 		// accumulated under the old gains would be applied at once under the new
 		// ones (and never bleed off with Ki 0). The same gains arrive every tick,
 		// so this only fires on a real change.
-		if (Drive.Kp != Gains.Kp || Drive.Ki != Gains.Ki || Drive.MaxIntegral != Gains.MaxIntegralTorque
-			|| Drive.StiffKdGiven != Gains.StiffDamping || Drive.StiffKiGiven != Gains.StiffIntegral)
+		// (Unless the caller keeps it: FRammsVelocityServoExtras::bKeepIntegral.)
+		if (!Extras.bKeepIntegral
+			&& (Drive.Kp != Gains.Kp || Drive.Ki != Gains.Ki || Drive.MaxIntegral != Gains.MaxIntegralTorque || Drive.StiffKdGiven != Gains.StiffDamping
+				|| Drive.StiffKiGiven != Gains.StiffIntegral))
 		{
 			Drive.Integral = 0.0;
 		}
@@ -411,6 +530,14 @@ bool FRammsMujocoActuationBackend::SetVelocityDrive(FName MotorId, float TargetR
 		Drive.StiffKiGiven = Gains.StiffIntegral;
 		Drive.Lo = TorqueMin;
 		Drive.Hi = TorqueMax;
+		Drive.TargetAcceleration = Extras.TargetAcceleration;
+		Drive.FeedForward = Extras.FeedForwardTorque;
+		Drive.bFollowLeg = Extras.bFollowLeg && !Transmission->bSlide;
+		Drive.RollRadius = FMath::Max(0.0f, Extras.RollRadiusCm) / 100.0;
+		if (Extras.bSetIntegral)
+		{
+			Drive.Integral = Gains.MaxIntegralTorque > 0.0f ? FMath::Clamp(Extras.Integral, -Gains.MaxIntegralTorque, Gains.MaxIntegralTorque) : Extras.Integral;
+		}
 		// A stiff loop: as the motor's gains ask (ramms.mj.StiffDrive 1), none
 		// (0), or -- experiments, 2 -- the motors named in StiffDriveMotors at
 		// the setting's gains.
@@ -468,6 +595,10 @@ bool FRammsMujocoActuationBackend::SetPositionProfile(FName MotorId, float Targe
 		ClearPositionProfile(MotorId);
 		return false;
 	};
+	if (IsMotorStopped(MotorId))
+	{
+		return true; // held where the stop froze it: taken, and not obeyed
+	}
 	UMjNodeComponent*	 Actuator = ResolveActuator(MotorId);
 	const FTransmission* Transmission = ResolveTransmission(MotorId);
 	if (!Actuator || !Transmission || !Articulation.IsValid())
@@ -672,6 +803,10 @@ bool FRammsMujocoActuationBackend::SetMotorBrake(FName MotorId, bool bEngaged)
 	Brake.DofAdr = DofAdr;
 	Brake.JointName = MoveTemp(JointName);
 	Brake.Torque = Torque;
+	if (!Brake.bEngaged)
+	{
+		Brake.bLoadRead = false; // engaged afresh: its load is read from the next step
+	}
 	Brake.bEngaged = true;
 	return true;
 }
@@ -721,6 +856,18 @@ void FRammsMujocoActuationBackend::StepTable(FDriveTable& Table, mjModel_* Model
 			Pair.Value.Count = 0;
 			Pair.Value.Head = 0;
 		}
+		if (!Table.Stops.IsEmpty())
+		{
+			// Under the robot's stop: what it holds is held where it stands at the start, from this very step -- pinned
+			// where it was held before, each joint would be driven back there -- and a stopped motor's profile (frozen
+			// on the place it held) goes with it. The robot base, once it sees the reset, keeps the stop or lifts it.
+			Table.Stops.Retake();
+			Table.Stops.bResetSeen = true;
+			for (const FName& MotorId : Table.StoppedMotors)
+			{
+				Table.Profiles.Remove(MotorId);
+			}
+		}
 	}
 	else if (Table.LastTime >= 0.0)
 	{
@@ -733,6 +880,18 @@ void FRammsMujocoActuationBackend::StepTable(FDriveTable& Table, mjModel_* Model
 	{
 		StepEfforts(Table, Model, Data, Dt);
 	}
+	if (Table.bAlive && Dt > 0.0)
+	{
+		ReadBrakeLoads(Table, Model, Data);
+	}
+	// The robot's stop (SetMotorStops): what its brakes carried in the step just finished, then the model put
+	// back as it was before the stop wrote into it for that step -- first, so that nothing below ever takes a
+	// stopped actuator's zeroed parameters or a stop brake's friction for the model's own.
+	if (Dt > 0.0)
+	{
+		Table.Stops.ReadLoads(Model, Data);
+	}
+	Table.Stops.Restore(Model);
 	// Then, on a dead table too: they still put back what they raised and
 	// narrowed (and what the stiff loops made servos).
 	StepBrakes(Table, Model);
@@ -740,10 +899,46 @@ void FRammsMujocoActuationBackend::StepTable(FDriveTable& Table, mjModel_* Model
 	if (!Table.bAlive || !Table.Articulation)
 	{
 		RestoreStiffened(Table, Model, nullptr);
+		Table.Stops.Apply(Model, Data, TConstArrayView<int32>(), /*bAlive=*/false, [](int32, double) {});
 		return;
 	}
 	StepDrives(Table, Model, Data, Dt);
 	StepProfiles(Table, Model, Data, Dt);
+	// ...and the stop written for the step about to run, last: over whatever the loops and profiles staged, and
+	// with a stiff loop dropped in this step already a plain motor again.
+	AMjArticulation* const Art = Table.Articulation;
+	Table.Stops.Apply(Model, Data, Art->GetOwnedActuatorIds(), /*bAlive=*/true, [Art](int32 Id, double Control) { Art->StageInternalControl(Id, Control); });
+}
+
+void FRammsMujocoActuationBackend::ReadBrakeLoads(FDriveTable& Table, const mjModel_* Model, const mjData_* Data)
+{
+	// A brake is its joint's friction loss, raised: one row of the step's
+	// solve, among the friction rows that follow the equalities. Its force is
+	// what the brake held in that step: with the motor's own torque, the
+	// wheel's share of whatever pulls the robot. One step's force swings with
+	// the contacts', so a few are smoothed.
+	constexpr double SmoothSteps = 8.0;
+	for (TPair<FName, FPhysicsBrake>& Pair : Table.Brakes)
+	{
+		FPhysicsBrake& Brake = Pair.Value;
+		if (!Brake.bEngaged || Brake.RaisedIn != Model || Brake.DofAdr < 0 || Brake.DofAdr >= Model->nv)
+		{
+			Brake.bLoadRead = false;
+			continue;
+		}
+		const int32 First = Data->ne;
+		const int32 End = FMath::Min<int32>(Data->ne + Data->nf, Data->nefc);
+		for (int32 Row = First; Row < End; ++Row)
+		{
+			if (Data->efc_type[Row] == mjCNSTR_FRICTION_DOF && Data->efc_id[Row] == Brake.DofAdr)
+			{
+				const double Force = Data->efc_force[Row];
+				Brake.Load = Brake.bLoadRead ? Brake.Load + (Force - Brake.Load) / SmoothSteps : Force;
+				Brake.bLoadRead = true;
+				break;
+			}
+		}
+	}
 }
 
 void FRammsMujocoActuationBackend::StepBrakes(FDriveTable& Table, mjModel_* Model)
@@ -932,8 +1127,31 @@ void FRammsMujocoActuationBackend::StepDrives(FDriveTable& Table, mjModel_* Mode
 		// loop still closed -- until the next one arrives. Dt is 0 while the
 		// simulation is paused, so a pause never ages it.
 		constexpr double StaleCommandSeconds = 0.5;
+		// (The target's own rate of change, SetVelocityServo: where it stands at
+		// the middle of the step about to run, never through rest.)
+		const double SinceWas = Drive.SinceCommand;
 		Drive.SinceCommand += Dt;
-		const double Target = Drive.SinceCommand > StaleCommandSeconds ? 0.0 : Drive.Target;
+		double Moved = Drive.Target;
+		if (Drive.TargetAcceleration != 0.0 && Drive.Target != 0.0)
+		{
+			Moved = Drive.Target + Drive.TargetAcceleration * (SinceWas + 0.5 * Dt);
+			if (Moved * Drive.Target < 0.0)
+			{
+				Moved = 0.0;
+			}
+		}
+		double Target = Drive.SinceCommand > StaleCommandSeconds ? 0.0 : Moved;
+		if (Drive.bFollowLeg)
+		{
+			// The wheel's leg moves under the robot: what that turns the wheel by
+			// this step is the loop's to add, here, from the joint rates the
+			// step before left -- the same the wheel's own rate below is read
+			// from -- through the bodies' axes as that step's start had them
+			// (RammsMjLegFollow.h). A command stale and taken as rest still
+			// follows the leg: the wheel then holds the robot's body still over
+			// the ground.
+			Target += LegFollowRate(Model, Data, Drive.DofAdr, Drive.RollRadius);
+		}
 		const int32	 Id = Drive.ActuatorId;
 		const double Gear = Model->actuator_gear[6 * Id];
 		const bool	 bOurs = Table.Stiffened.Contains(Id);
@@ -986,7 +1204,9 @@ void FRammsMujocoActuationBackend::StepDrives(FDriveTable& Table, mjModel_* Mode
 			{
 				Integral = FMath::Clamp(Integral, -Drive.MaxIntegral, Drive.MaxIntegral);
 			}
-			const double Force = KdA * Gear * (QdTarget - Qd) + Integral;
+			// (A torque fed forward, SetVelocityServo: in the actuator's force, beside the integral.)
+			const double Fed = Drive.FeedForward / Gear;
+			const double Force = KdA * Gear * (QdTarget - Qd) + Integral + Fed;
 			const bool	 bSaturated = Force < Lo || Force > Hi;
 			if (bSaturated)
 			{
@@ -1023,7 +1243,7 @@ void FRammsMujocoActuationBackend::StepDrives(FDriveTable& Table, mjModel_* Mode
 			Model->actuator_forcerange[2 * Id] = Lo;
 			Model->actuator_forcerange[2 * Id + 1] = Hi;
 			Model->actuator_ctrllimited[Id] = false;
-			Table.Articulation->StageInternalControl(Id, Gear * QdTarget + Integral / KdA);
+			Table.Articulation->StageInternalControl(Id, Gear * QdTarget + (Integral + Fed) / KdA);
 			continue;
 		}
 		// The same PI the base runs, in the joint's sense: integral capped,
@@ -1034,7 +1254,7 @@ void FRammsMujocoActuationBackend::StepDrives(FDriveTable& Table, mjModel_* Mode
 		{
 			Integral = FMath::Clamp(Integral, -Drive.MaxIntegral, Drive.MaxIntegral);
 		}
-		double Output = Drive.Kp * Error + Integral;
+		double Output = Drive.Kp * Error + Integral + Drive.FeedForward;
 		if (Drive.Lo < Drive.Hi)
 		{
 			const double Clamped = FMath::Clamp(Output, Drive.Lo, Drive.Hi);
@@ -1424,4 +1644,274 @@ void FRammsMujocoActuationBackend::StepCaps(FDriveTable& Table, mjModel_* Model)
 			It.RemoveCurrent();
 		}
 	}
+}
+
+// --- the robot's stop ---------------------------------------------------------------------------
+
+bool FRammsMujocoActuationBackend::IsMotorStopped(FName MotorId) const
+{
+	if (!DriveTable)
+	{
+		return false;
+	}
+	FScopeLock Lock(&DriveTable->Lock);
+	return DriveTable->StoppedMotors.Contains(MotorId);
+}
+
+bool FRammsMujocoActuationBackend::SetMotorStops(const FRammsStopRequest& Request, TArray<float>* OutHeldAt)
+{
+	if (OutHeldAt)
+	{
+		OutHeldAt->Init(NAN, Request.Motors.Num());
+	}
+	AMjArticulation* const Art = Articulation.Get();
+	if (!Art)
+	{
+		return false;
+	}
+	UMjPhysicsEngine* const Engine = AAMjManager::ResolveEngine(Art);
+	if (!Engine)
+	{
+		// Nothing compiled to stop yet: the robot base sends the stop again every tick.
+		return true;
+	}
+	if (!DriveTable && Request.IsEmpty())
+	{
+		return true; // nothing was ever stopped
+	}
+	const mjModel* const Model = Engine->GetModel();
+	// Everything looked up before the lock (the physics thread holds it while it steps the table).
+	struct FResolved
+	{
+		RammsMjHold::FActuatorStop Stop;
+		double					   CtrlPerUnit = 1.0;
+		bool					   bNamed = false;
+		/** A position servo's control as it is staged now (what it is commanded, whoever staged it: the robot
+		 *  base, a release's park, a keyframe's controls), where that is what the next step would run on. */
+		bool   bStaged = false;
+		double Staged = 0.0;
+	};
+	TArray<FResolved> Resolved;
+	Resolved.SetNum(Request.Motors.Num());
+	const auto ModeOf = [](ERammsMotorStop Stop) {
+		return Stop == ERammsMotorStop::Hold ? RammsMjHold::EMode::Hold : (Stop == ERammsMotorStop::Off ? RammsMjHold::EMode::Off : RammsMjHold::EMode::None);
+	};
+	// A stop brake's figure for a motor SetMotorBrake cannot brake (ResolveBrake refuses whatever is not a plain
+	// motor): its row's BrakeTorque, else what its actuator can apply about its joint. False: neither is known.
+	const auto RateStopBrake = [this, Model](FName MotorId, const TOptional<int32>& Bound, double& OutTorque) {
+		FRammsMotorSpec					Spec;
+		const URammsRobotBaseComponent* Base = BaseComponent.Get();
+		if (Base && Base->GetMotorSpec(MotorId, Spec) && Spec.BrakeTorque > 0.0f)
+		{
+			OutTorque = Spec.BrakeTorque;
+			return true;
+		}
+		const int32 Id = Bound.IsSet() ? Bound.GetValue() : INDEX_NONE;
+		if (!Model || Id < 0 || Id >= Model->nu || Model->actuator_trntype[Id] != mjTRN_JOINT)
+		{
+			return false;
+		}
+		double Most = 0.0;
+		if (Model->actuator_forcelimited[Id])
+		{
+			Most = FMath::Max(FMath::Abs(Model->actuator_forcerange[2 * Id]), FMath::Abs(Model->actuator_forcerange[2 * Id + 1])) * FMath::Abs(Model->actuator_gear[6 * Id]);
+		}
+		const int32 Joint = Model->actuator_trnid[2 * Id];
+		if (Joint >= 0 && Joint < Model->njnt && Model->jnt_actfrclimited[Joint])
+		{
+			const double Limit = FMath::Max(FMath::Abs(Model->jnt_actfrcrange[2 * Joint]), FMath::Abs(Model->jnt_actfrcrange[2 * Joint + 1]));
+			Most = Most > 0.0 ? FMath::Min(Most, Limit) : Limit;
+		}
+		OutTorque = Most;
+		return Most > 0.0;
+	};
+	for (int32 i = 0; i < Request.Motors.Num(); ++i)
+	{
+		const FRammsMotorStop& Entry = Request.Motors[i];
+		FResolved&			   R = Resolved[i];
+		// Its actuator's compiled name: found now, else as it was last (a recompile in progress).
+		UMjNodeComponent* const Actuator = ResolveActuator(Entry.MotorId);
+		const TOptional<int32>	Bound = Actuator ? Actuator->GetBoundId() : TOptional<int32>();
+		if (Model && Bound.IsSet() && Bound.GetValue() >= 0 && Bound.GetValue() < Model->nu)
+		{
+			if (const char* const Utf8 = mj_id2name(Model, mjOBJ_ACTUATOR, Bound.GetValue()))
+			{
+				StopActuatorNames.Add(Entry.MotorId, FString(UTF8_TO_TCHAR(Utf8)));
+			}
+		}
+		const FString* const Name = StopActuatorNames.Find(Entry.MotorId);
+		if (!Name || Name->IsEmpty())
+		{
+			continue;
+		}
+		R.bNamed = true;
+		R.Stop.Name = *Name;
+		R.Stop.Mode = ModeOf(Entry.Stop);
+		R.Stop.bBrake = Entry.bBrake;
+		if (const FTransmission* Trn = ResolveTransmission(Entry.MotorId))
+		{
+			// (A servo's control per unit of its joint; a motor's command is its control.)
+			R.CtrlPerUnit = Trn->bServo ? Trn->CtrlPerUnit : 1.0;
+			if (Trn->bServo && Actuator && Entry.Stop == ERammsMotorStop::Hold && !FMath::IsFinite(Entry.Command) && !Art->IsHoldingKeyframe())
+			{
+				// Held where it is commanded now: the control staged for it, which is this frame's word
+				// (the last step's applied control is a frame older, and for a motor let go in this frame
+				// still the command it was let go from).
+				R.Staged = UMjActuatorRuntime::GetControl(Actuator);
+				R.bStaged = FMath::IsFinite(R.Staged);
+			}
+		}
+		R.Stop.Command = FMath::IsFinite(Entry.Command) ? Entry.Command * R.CtrlPerUnit : NAN;
+		if (Entry.bBrake)
+		{
+			if (Entry.BrakeTorque > 0.0f)
+			{
+				R.Stop.BrakeTorque = Entry.BrakeTorque;
+			}
+			else
+			{
+				// 0: as SetMotorBrake rates a motor (its row's figure, else what it can apply); a servo's, or a
+				// brake asked not to slip, does not slip (RammsMjActuatorHold.h: where it can be, it is the pin).
+				UMjPhysicsEngine* Unused = nullptr;
+				const mjModel*	  UnusedModel = nullptr;
+				int32			  Joint = INDEX_NONE, DofAdr = INDEX_NONE;
+				double			  Rated = 0.0;
+				bool			  bRated = Entry.BrakeTorque == 0.0f && ResolveBrake(Entry.MotorId, Unused, UnusedModel, Joint, DofAdr, Rated);
+				if (!bRated && Entry.BrakeTorque == 0.0f)
+				{
+					// A motor asked for its own rating that SetMotorBrake cannot brake (a wheel on a servo of
+					// its joint's rate): its row's figure all the same, else what its actuator can apply.
+					bRated = RateStopBrake(Entry.MotorId, Bound, Rated);
+				}
+				R.Stop.BrakeTorque = bRated ? Rated : RammsMjHold::NoSlipBrakeNm;
+				R.Stop.bNoSlip = !bRated;
+			}
+		}
+	}
+	TSet<FString> WithoutBrake;
+	for (const FName& Name : Request.OthersWithoutBrake)
+	{
+		WithoutBrake.Add(Name.ToString());
+	}
+	FDriveTable& Table = EnsureDriveTable(*Engine);
+	FScopeLock	 Lock(&Table.Lock);
+	Table.Articulation = Art;
+	Table.StoppedMotors.Reset();
+	TArray<RammsMjHold::FActuatorStop> Named;
+	for (int32 i = 0; i < Request.Motors.Num(); ++i)
+	{
+		const FRammsMotorStop& Entry = Request.Motors[i];
+		FResolved&			   R = Resolved[i];
+		if (Entry.Stop != ERammsMotorStop::None)
+		{
+			// A stopped motor is not also driven by a loop, and nothing else commands it meanwhile.
+			Table.StoppedMotors.Add(Entry.MotorId);
+			Table.Drives.Remove(Entry.MotorId);
+		}
+		// (Switched off, its profile goes: behind a brake that does not slip it is pinned where its joint
+		// stands, not where its profile had its setpoint -- RammsMjActuatorHold.h.)
+		const bool bPinned = Entry.Stop == ERammsMotorStop::Hold;
+		if (Entry.Stop == ERammsMotorStop::Off || (Request.bWhereTheyStand && Entry.Stop != ERammsMotorStop::None))
+		{
+			// (Pinned afresh where it stands, after a simulation reset: not where a profile -- begun again from the
+			// start toward the place it held before -- has its setpoint.)
+			Table.Profiles.Remove(Entry.MotorId);
+		}
+		else if (bPinned && !FMath::IsFinite(Entry.Command))
+		{
+			bool bFrozen = false;
+			if (FPhysicsProfile* Profile = Table.Profiles.Find(Entry.MotorId))
+			{
+				// A profile being eased stops where its setpoint is, at once: no lead, nothing more of its ramp.
+				// (Both motors of a linkage stop on their planned path at the same instant.)
+				if (Profile->bStarted || Profile->bStartGiven)
+				{
+					double Setpoint = Profile->bStarted ? Profile->Follower.Setpoint : Profile->StartFrom;
+					if (Profile->Lo < Profile->Hi)
+					{
+						Setpoint = FMath::Clamp(Setpoint, Profile->Lo, Profile->Hi);
+					}
+					Profile->Follower.Reset(Setpoint);
+					Profile->bStarted = true;
+					Profile->bStartGiven = false;
+					Profile->Target = Setpoint;
+					Profile->SeenCommands = Profile->Commands;
+					bFrozen = true;
+					if (OutHeldAt && Entry.Stop == ERammsMotorStop::Hold)
+					{
+						(*OutHeldAt)[i] = static_cast<float>(Setpoint);
+					}
+					R.Stop.Command = Setpoint * Profile->CtrlPerUnit;
+				}
+			}
+			if (!bFrozen && R.bNamed && R.bStaged)
+			{
+				// No profile: where it is commanded now, unless it is held already (what it was pinned at
+				// then stands, whatever has been staged since).
+				const RammsMjHold::FActuatorStop* Held = Table.Stops.Stops.Find(R.Stop.Name);
+				if (!Held || Held->Mode != RammsMjHold::EMode::Hold)
+				{
+					R.Stop.Command = R.Staged;
+					if (OutHeldAt && FMath::Abs(R.CtrlPerUnit) > UE_SMALL_NUMBER)
+					{
+						(*OutHeldAt)[i] = static_cast<float>(R.Staged / R.CtrlPerUnit);
+					}
+				}
+			}
+		}
+		if (Entry.Stop == ERammsMotorStop::Hold && Entry.bWithinTorqueLimit)
+		{
+			// Held within the torque limit in force on it: the limit's force (the actuator's own units) goes with
+			// the hold, and bounds the pin where the joint stands as it is taken (RammsMjActuatorHold.h). The
+			// limit itself may be lifted in this same step.
+			if (const FPhysicsCap* Cap = Table.Caps.Find(Entry.MotorId))
+			{
+				// (As StepCaps applies it: never across zero.)
+				R.Stop.PinForceLo = FMath::Min(Cap->Lo, 0.0);
+				R.Stop.PinForceHi = FMath::Max(Cap->Hi, 0.0);
+			}
+		}
+		if (R.bNamed)
+		{
+			Named.Add(MoveTemp(R.Stop));
+		}
+	}
+	double OthersTorque = RammsMjHold::NoSlipBrakeNm;
+	if (Request.Others.BrakeTorque > 0.0f)
+	{
+		OthersTorque = Request.Others.BrakeTorque;
+	}
+	Table.Stops.Set(MoveTemp(Named), ModeOf(Request.Others.Stop), Request.Others.bBrake, OthersTorque, MoveTemp(WithoutBrake),
+		/*bInOthersNoSlip=*/Request.Others.bBrake && !(Request.Others.BrakeTorque > 0.0f), Request.bWhereTheyStand);
+	return true;
+}
+
+bool FRammsMujocoActuationBackend::GetMotorStopState(FName MotorId, FRammsMotorStopState& Out) const
+{
+	Out = FRammsMotorStopState();
+	const FString* const Name = StopActuatorNames.Find(MotorId);
+	if (!DriveTable || !Name)
+	{
+		return false;
+	}
+	double ResumeCtrl = 0.0;
+	bool   bResume = false;
+	{
+		FScopeLock						  Lock(&DriveTable->Lock);
+		const RammsMjHold::FActuatorStop* Entry = DriveTable->Stops.Stops.Find(*Name);
+		if (!Entry || (Entry->Mode == RammsMjHold::EMode::None && !Entry->bBrake))
+		{
+			return false;
+		}
+		Out.bInForce = true;
+		Out.bHeld = Entry->Applied == RammsMjHold::EMode::Hold && Entry->bPinTaken;
+		Out.BrakeLoad = Entry->bLoadRead ? static_cast<float>(Entry->Load) : 0.0f;
+		ResumeCtrl = Entry->ResumeCtrl;
+		bResume = Entry->bResumeKnown;
+	}
+	// In the joint's units: a servo's control is its joint's position times its gear (metres on a slide).
+	const FTransmission* Trn = ResolveTransmission(MotorId);
+	Out.bResumeKnown = bResume && Trn && Trn->bServo && FMath::Abs(Trn->CtrlPerUnit) > UE_SMALL_NUMBER;
+	Out.ResumeCommand = Out.bResumeKnown ? static_cast<float>(ResumeCtrl / Trn->CtrlPerUnit) : GetValue(MotorId);
+	return true;
 }

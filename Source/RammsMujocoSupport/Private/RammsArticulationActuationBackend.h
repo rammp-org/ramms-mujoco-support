@@ -25,6 +25,8 @@ public:
 	virtual void  SetCommand(FName MotorId, float Value) override;
 	virtual float GetValue(FName MotorId) const override;
 	virtual float GetVelocity(FName MotorId) const override;
+	/** A slide's joint (GetValue in cm). */
+	virtual bool  IsMotorLinear(FName MotorId) const override;
 	virtual bool  ReleaseMotor(FName MotorId) override;
 	virtual bool  GetMotorTransform(FName MotorId, FTransform& OutWorld) const override;
 	virtual bool  SetVelocityDrive(FName MotorId, float TargetRate, const FRammsVelocityGains& Gains,
@@ -72,6 +74,7 @@ public:
 	virtual void   SetCommand(FName MotorId, float Value) override { Active().SetCommand(MotorId, Value); }
 	virtual float  GetValue(FName MotorId) const override { return Active().GetValue(MotorId); }
 	virtual float  GetVelocity(FName MotorId) const override { return Active().GetVelocity(MotorId); }
+	virtual bool   IsMotorLinear(FName MotorId) const override { return Active().IsMotorLinear(MotorId); }
 	virtual bool   ReleaseMotor(FName MotorId) override { return Active().ReleaseMotor(MotorId); }
 	virtual bool   GetMotorTransform(FName MotorId, FTransform& OutWorld) const override { return Active().GetMotorTransform(MotorId, OutWorld); }
 	virtual double GetSimulationTime() const override { return Active().GetSimulationTime(); }
@@ -92,6 +95,19 @@ public:
 	virtual bool SetMotorTorqueLimit(FName MotorId, float MinTorque, float MaxTorque) override
 	{
 		return Active().SetMotorTorqueLimit(MotorId, MinTorque, MaxTorque);
+	}
+	/** The active engine's (the Chaos articulation has none of these: a caller's loop is then its own, once a
+	 *  tick, and nothing is known of the ground). */
+	virtual bool SetVelocityServo(FName MotorId, float TargetRate, const FRammsVelocityGains& Gains, float TorqueMin, float TorqueMax,
+		const FRammsVelocityServoExtras& Extras) override;
+	virtual bool GetVelocityDriveIntegral(FName MotorId, float& OutTorque) const override { return Active().GetVelocityDriveIntegral(MotorId, OutTorque); }
+	virtual bool CanFollowLeg(FName MotorId) const override { return Active().CanFollowLeg(MotorId); }
+	virtual bool SetMotorStops(const FRammsStopRequest& Request, TArray<float>* OutHeldAt = nullptr) override { return Active().SetMotorStops(Request, OutHeldAt); }
+	virtual bool GetMotorStopState(FName MotorId, FRammsMotorStopState& Out) const override { return Active().GetMotorStopState(MotorId, Out); }
+	virtual bool GetMotorBrakeLoad(FName MotorId, float& OutTorque) const override { return Active().GetMotorBrakeLoad(MotorId, OutTorque); }
+	virtual bool GetGroundSupport(TConstArrayView<FName> WheelMotors, float WindowSeconds, FRammsGroundSupport& Out) const override
+	{
+		return Active().GetGroundSupport(WheelMotors, WindowSeconds, Out);
 	}
 
 private:

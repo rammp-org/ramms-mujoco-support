@@ -69,4 +69,6 @@ public:
 	virtual bool  ReadTarget(FName Id, float& OutTarget) const override;
 	virtual bool  ReadControlText(FName Id, FText& OutText) const override;
 	virtual int32 GetControlOrder() const override { return 200; }
+	/** Nothing of the robot moves by these: usable while its emergency stop or a power loss is latched. */
+	virtual bool AllowsControlWhileStopped(FName Id) const override { return true; }
 };

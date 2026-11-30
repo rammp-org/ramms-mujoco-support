@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "MuJoCo/Controllers/MjArticulationController.h"
+#include "RammsRobotStop.h"
 #include "RammsMjEndEffectorController.generated.h"
 
 class UMjNodeComponent;
@@ -21,7 +22,7 @@ class UMjNodeComponent;
  * the joints between the base and the end effector; the base's actuators keep their own commands.
  */
 UCLASS(ClassGroup = (Ramms), meta = (BlueprintSpawnableComponent))
-class RAMMSMUJOCOSUPPORT_API URammsMjEndEffectorController : public UMjArticulationController
+class RAMMSMUJOCOSUPPORT_API URammsMjEndEffectorController : public UMjArticulationController, public IRammsStopParticipant
 {
 	GENERATED_BODY()
 
@@ -112,9 +113,15 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "EE IK")
 	void MoveTargetBy(FVector DeltaMeters, FRotator DeltaRotDeg, bool bLocalFrame);
 
-	/** Set grip: 0 = open, 1 = closed (mapped to the gripper actuator's ctrl range). */
+	/** Set grip: 0 = open, 1 = closed (mapped to the gripper actuator's ctrl range). Not while the robot is stopped
+	 *  (IsStopHeld): the gripper is held where it stands, and asked again afterwards it moves. */
 	UFUNCTION(BlueprintCallable, Category = "EE IK")
 	void SetGrip(float Value01);
+
+	/** The robot is stopped (its emergency stop, a power loss): the arm and the gripper are held where they stand,
+	 *  and nothing asked of them is taken. */
+	UFUNCTION(BlueprintPure, Category = "EE IK")
+	bool IsStopHeld() const;
 
 	UFUNCTION(BlueprintCallable, Category = "EE IK")
 	void OpenGripper() { SetGrip(0.0f); }
@@ -146,6 +153,20 @@ public:
 	virtual void Bind(mjModel* m, mjData* d, const TMap<int32, UMjNodeComponent*>& ActuatorIdMap) override;
 	virtual void ComputeAndApply(mjModel* m, mjData* d, uint8 Source) override;
 	virtual FString GetKindName() const override { return TEXT("ee_ik"); }
+
+	// --- IRammsStopParticipant: the robot's emergency stop and power loss (RammsRobotStop.h) ---
+	//
+	// This controller writes the arm's controls itself, every physics step. A stop ends a stow under way (it is
+	// not taken up again: asked again, it stows). While the robot is stopped the backend holds each joint where it
+	// stands (pinned under an emergency stop, braked without power), whatever is written, and this controller takes
+	// what it is pinned at as its own command -- where it stands, for one the stop leaves free (no power-off brake):
+	// no IK, no stow, and a target or a grip set meanwhile is not taken. After the stop the arm stays exactly there,
+	// on those commands, until it is asked to move (a target set or moved, a stow, a re-sync): then the IK target is
+	// taken from the pose the arm is in; the gripper likewise until a grip is asked. After a power loss a joint that
+	// moved while it had no power is commanded where it now stands, and the home pose is not applied.
+	virtual void OnRobotStopped(ERammsStopCause Cause) override;
+	virtual void OnRobotPowerRestored() override;
+	virtual void OnRobotStopCleared() override;
 
 private:
 	/** Articulation reset: drop the target and grip so they re-seed from the reset pose. */
@@ -187,8 +208,22 @@ private:
 	double TgtQuat[4] = {1, 0, 0, 0};  // MuJoCo wxyz
 	double GripCtrl = 0.0;
 	bool bTargetInit = false;
+	bool					 bStopHeld = false;		 // the robot is stopped: the last commands written unchanged (under TargetMutex)
+	bool					 bColdResume = false;	 // power came back: the commands taken from where the joints stand, once (under TargetMutex)
 	bool					 bStowRequested = false; // Stow() asked; the physics step takes it up
 	bool					 bStowed = false;		 // the arm at its home pose, as of the last physics step
+	bool					 bHoldUntilAsked = false;  // after a stop: the arm on the commands the stop held it at, until asked to move (under TargetMutex)
+	bool					 bResetSinceStop = false;  // the simulation reset while stopped: nothing to hold once the stop clears (under TargetMutex)
+	bool					 bPendingPosition = false; // a position asked for after a stop, taken as the target is seeded (under TargetMutex)
+	double					 PendingPos[3] = { 0, 0, 0 };
+	/** The arm's servo laws as compiled (Bind): where a stop has pinned each is read from them. */
+	TArray<double> ArmGain;
+	TArray<double> ArmBias0;
+	TArray<double> ArmBias1;
+	/** ...and the gripper's (one entry; none without a gripper). */
+	TArray<double> GripGain;
+	TArray<double> GripBias0;
+	TArray<double> GripBias1;
 
 	// Stowing (physics thread): the arm joints driven to HomeArmAngles in joint space, the IK paused.
 	bool bStowing = false;

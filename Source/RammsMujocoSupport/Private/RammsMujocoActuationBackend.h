@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "HAL/CriticalSection.h"
 #include "RammsActuationBackend.h"
+#include "RammsMjActuatorHold.h"
 #include "RammsMotionProfile.h"
 #include "UObject/WeakObjectPtr.h"
 
@@ -54,6 +55,8 @@ public:
 	virtual void  SetCommand(FName MotorId, float Value) override;
 	virtual float GetValue(FName MotorId) const override;
 	virtual float GetVelocity(FName MotorId) const override;
+	/** A slide's joint (GetValue in cm). */
+	virtual bool  IsMotorLinear(FName MotorId) const override;
 	virtual bool  ReleaseMotor(FName MotorId) override;
 	virtual bool  GetMotorTransform(FName MotorId, FTransform& OutWorld) const override;
 	/** mjData::time as of the last snapshot the engine stepping this articulation
@@ -67,6 +70,25 @@ public:
 	virtual bool SetVelocityDrive(FName MotorId, float TargetRate, const FRammsVelocityGains& Gains,
 		float TorqueMin, float TorqueMax) override;
 	virtual void ClearVelocityDrive(FName MotorId) override;
+	/** SetVelocityDrive's loop with a caller's gains, its target moving at
+	 *  Extras.TargetAcceleration between commands (never through rest) and
+	 *  Extras.FeedForwardTorque added to its output, in the same callback.
+	 *  (A stiff loop -- Gains.StiffDamping under ramms.mj.StiffDrive -- takes
+	 *  the torque fed forward and not the target's own rate of change.) */
+	virtual bool SetVelocityServo(FName MotorId, float TargetRate, const FRammsVelocityGains& Gains, float TorqueMin, float TorqueMax,
+		const FRammsVelocityServoExtras& Extras) override;
+	virtual bool GetVelocityDriveIntegral(FName MotorId, float& OutTorque) const override;
+	/** A compiled actuator on a hinge whose body hangs from another body of
+	 *  the robot: its loop reads, every physics step, how that body turns
+	 *  about the hinge's axis and how the hinge's own body moves over the
+	 *  robot's root body (FRammsVelocityServoExtras::bFollowLeg). */
+	virtual bool CanFollowLeg(FName MotorId) const override;
+	/** The force of the joint's friction-loss constraint in the last step's
+	 *  solve (the brake is that friction, raised), smoothed over a few steps. */
+	virtual bool GetMotorBrakeLoad(FName MotorId, float& OutTorque) const override;
+	/** URammsMjGroundSupportLibrary's reading: each wheel asked about and
+	 *  each other body that bears, with the surface it bears on. */
+	virtual bool GetGroundSupport(TConstArrayView<FName> WheelMotors, float WindowSeconds, FRammsGroundSupport& Out) const override;
 	/** Steps the profile in the same pre-step callback, every physics step. */
 	virtual bool SetPositionProfile(FName MotorId, float Target, float MaxVelocity, float MaxAcceleration,
 		float StartFrom) override;
@@ -92,6 +114,21 @@ public:
 	 *  callback every physics step, and put back once cleared
 	 *  (ramms.mj.TorqueCaps). Not for a servo a stiff speed loop runs. */
 	virtual bool SetMotorTorqueLimit(FName MotorId, float MinTorque, float MaxTorque) override;
+
+	/**
+	 * The robot's stop, kept in the compiled model every physics step
+	 * (RammsMjActuatorHold.h): an actuator switched off has its gain and bias
+	 * zeroed (no force whatever is staged or written to its control, the
+	 * arm's physics-rate controller included); one held is pinned at a
+	 * control; a stop brake is the joint's friction loss raised and made
+	 * hard, a request apart from SetMotorBrake's (a controller releasing its
+	 * own brake does not open it). Every actuator the articulation owns that
+	 * the request does not name takes its Others. While a motor is stopped,
+	 * SetCommand, SetVelocityServo, SetPositionProfile and ReleaseMotor on it
+	 * do nothing.
+	 */
+	virtual bool SetMotorStops(const FRammsStopRequest& Request, TArray<float>* OutHeldAt = nullptr) override;
+	virtual bool GetMotorStopState(FName MotorId, FRammsMotorStopState& Out) const override;
 
 	virtual ~FRammsMujocoActuationBackend() override;
 
@@ -149,6 +186,14 @@ private:
 		double Lo = 0.0;
 		double Hi = 0.0;
 		double Integral = 0.0;
+		/** SetVelocityServo's extras: the target's own rate of change between
+		 *  commands (never through rest) and a torque added to the output. */
+		double TargetAcceleration = 0.0;
+		double FeedForward = 0.0;
+		/** ...and that the loop follows its wheel's leg (FRammsVelocityServoExtras::
+		 *  bFollowLeg), the wheel rolling on RollRadius (m; 0: its link's turn alone). */
+		bool   bFollowLeg = false;
+		double RollRadius = 0.0;
 		/** A stiff loop's damping and integral at the joint (0: the plain loop),
 		 *  and the gains' own figures (a change starts the integral over). */
 		double StiffKd = 0.0;
@@ -199,6 +244,11 @@ private:
 		double			Original = 0.0;
 		double			OriginalRef[2] = {};
 		double			OriginalImp[5] = {};
+		/** What the friction held in the last steps (N*m, the joint's sense;
+		 *  GetMotorBrakeLoad), and whether a step has been read since it was
+		 *  engaged. */
+		double Load = 0.0;
+		bool   bLoadRead = false;
 	};
 
 	/** A motor's brake as SetMotorBrake would apply it: the model, the joint
@@ -211,6 +261,15 @@ private:
 	/** A motor's compiled joint-transmission actuator: its engine, model and
 	 *  id. False before it is compiled, or for another transmission. */
 	bool ResolveJointActuator(FName MotorId, UMjPhysicsEngine*& OutEngine, const mjModel_*& OutModel, int32& OutActuatorId) const;
+
+	/** What a wheel's leg turns it by this step (rad/s, the joint's sense;
+	 *  FRammsVelocityServoExtras::LegFollowRate): the body the joint at DofAdr
+	 *  hangs from as it turns about the joint's axis, and the joint's own body
+	 *  as it moves over the robot's root body, from the joint rates as they
+	 *  stand (RammsMjLegFollow.h). 0 where there is no leg to follow: a joint
+	 *  that is no hinge, one hung from the world or from the robot's body
+	 *  itself, a robot whose body does not float. */
+	static double LegFollowRate(const mjModel_* Model, const mjData_* Data, int32 DofAdr, double RollRadius);
 
 	/** One physics step of a motor's actuator force (GetMotorEffort): the
 	 *  joint-sense force over the step just finished, how long the step was,
@@ -291,6 +350,9 @@ private:
 		 *  were in CappedIn. */
 		TMap<FName, FPhysicsEffort> Efforts;
 		TMap<FName, FPhysicsCap>	Caps;
+		/** The robot's stop (SetMotorStops), and the motors it stops: their commands are refused meanwhile. */
+		RammsMjHold::FStopSet		Stops;
+		TSet<FName>					StoppedMotors;
 		TMap<int32, FCappedRange>	CapOriginal;
 		const mjModel_*				CappedIn = nullptr;
 		AMjArticulation*			Articulation = nullptr;
@@ -300,6 +362,10 @@ private:
 	};
 	mutable TSharedPtr<FDriveTable, ESPMode::ThreadSafe> DriveTable;
 	mutable bool										 bDriveCallbackRegistered = false;
+	/** A motor's actuator by its compiled name, as last resolved: what a stop is kept by across a recompile. */
+	mutable TMap<FName, FString> StopActuatorNames;
+	/** A stop has the motor: nothing else commands it. */
+	bool IsMotorStopped(FName MotorId) const;
 
 	/** The table, made on first use, and the callback that steps it registered
 	 *  with Engine (const: a read of the efforts starts their recording). */
@@ -310,6 +376,8 @@ private:
 	 *  paused. */
 	static void StepTable(FDriveTable& Table, mjModel_* Model, const mjData_* Data);
 	static void StepBrakes(FDriveTable& Table, mjModel_* Model);
+	/** Each engaged brake's load, from the solve of the step just finished. */
+	static void ReadBrakeLoads(FDriveTable& Table, const mjModel_* Model, const mjData_* Data);
 	static void StepDrives(FDriveTable& Table, mjModel_* Model, const mjData_* Data, double Dt);
 	/** Puts back every actuator StepDrives made a servo that is not in Keep
 	 *  (null: every one). */

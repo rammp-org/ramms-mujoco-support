@@ -82,6 +82,12 @@ float FRammsChaosArticulationBackend::GetValue(FName MotorId) const
 	return bSlide ? Q * 100.0f : Q;
 }
 
+bool FRammsChaosArticulationBackend::IsMotorLinear(FName MotorId) const
+{
+	bool bSlide = false;
+	return !JointOf(MotorId, bSlide).IsNone() && bSlide;
+}
+
 float FRammsChaosArticulationBackend::GetVelocity(FName MotorId) const
 {
 	bool		bSlide = false;
@@ -201,6 +207,18 @@ bool FRammsArticulationActuationBackend::SetVelocityDrive(FName MotorId, float T
 		: static_cast<IRammsActuationBackend&>(Chaos);
 	Other.ClearVelocityDrive(MotorId);
 	return Engine.SetVelocityDrive(MotorId, TargetRate, Gains, TorqueMin, TorqueMax);
+}
+
+bool FRammsArticulationActuationBackend::SetVelocityServo(FName MotorId, float TargetRate, const FRammsVelocityGains& Gains, float TorqueMin, float TorqueMax,
+	const FRammsVelocityServoExtras& Extras)
+{
+	// As SetVelocityDrive: only the active engine runs a loop.
+	IRammsActuationBackend& Engine = Active();
+	IRammsActuationBackend& Other = &Engine == static_cast<IRammsActuationBackend*>(&Chaos)
+		? static_cast<IRammsActuationBackend&>(Mujoco)
+		: static_cast<IRammsActuationBackend&>(Chaos);
+	Other.ClearVelocityDrive(MotorId);
+	return Engine.SetVelocityServo(MotorId, TargetRate, Gains, TorqueMin, TorqueMax, Extras);
 }
 
 void FRammsArticulationActuationBackend::ClearVelocityDrive(FName MotorId)
