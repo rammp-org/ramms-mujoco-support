@@ -3,6 +3,7 @@
 #include "RammsMujocoActuationBackend.h"
 #include "RammsMjGroundSupportLibrary.h"
 #include "RammsMjLegFollow.h"
+#include "RammsMjNoSlip.h"
 #include "RammsRobotBaseComponent.h"
 #include "MuJoCo/Core/AMjManager.h"
 #include "MuJoCo/Core/MjArticulation.h"
@@ -45,6 +46,23 @@ static TAutoConsoleVariable<int32> CVarRammsMjServoFeedForward(TEXT("ramms.mj.Se
 static TAutoConsoleVariable<int32> CVarRammsMjTorqueCaps(TEXT("ramms.mj.TorqueCaps"), 1,
 	TEXT("A plain position servo's torque limit (SetMotorTorqueLimit: a drive's per-direction limit, narrowing its force range "
 		 "every physics step): 1 (the default) applied; 0 refused, and every limit in force put back from the next physics step."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarRammsMjBrakeNoSlip(TEXT("Ramms.MuJoCo.BrakeNoSlip"), 1,
+	TEXT("MuJoCo's noslip pass while a robot holds a wheel brake closed (RammsMjNoSlip.h): MuJoCo's friction is soft, so a ")
+		TEXT("braked wheel's tyre slides slowly under a slope's pull (a centimetre or two a minute) where a real one would ")
+			TEXT("stand; the pass solves the friction rows again without that give, in every contact of the scene, for as long ")
+				TEXT("as any robot in it asks. 0: never (MuJoCo as authored); 1 (the default): while a robot's stop brakes are ")
+					TEXT("closed (an emergency stop, a power loss, or the brakes left closed after one); 2: also while a drive ")
+						TEXT("holds its wheels braked (a drive's hold then stands still too, but a robot held at rest settles ")
+							TEXT("differently, and the curb planner, sensitive to that, refused a descent it plans today)."),
+	ECVF_Default);
+static TAutoConsoleVariable<int32> CVarRammsMjBrakeNoSlipIterations(TEXT("Ramms.MuJoCo.BrakeNoSlipIterations"), RammsMjNoSlip::DefaultIterations,
+	TEXT("Ramms.MuJoCo.BrakeNoSlip: the noslip pass's iterations while it is on (at least: a model authored with more keeps its own)."),
+	ECVF_Default);
+static TAutoConsoleVariable<float> CVarRammsMjBrakeNoSlipTolerance(TEXT("Ramms.MuJoCo.BrakeNoSlipTolerance"), static_cast<float>(RammsMjNoSlip::DefaultTolerance),
+	TEXT("Ramms.MuJoCo.BrakeNoSlip: the noslip pass's tolerance while it is on (at most: a model authored with less keeps its own). ")
+		TEXT("At MuJoCo's default (1e-6) a braked wheel's own friction row is not solved out and the robot still creeps."),
 	ECVF_Default);
 
 bool FRammsMujocoActuationBackend::Initialize(URammsRobotBaseComponent& Base)
@@ -900,6 +918,7 @@ void FRammsMujocoActuationBackend::StepTable(FDriveTable& Table, mjModel_* Model
 	{
 		RestoreStiffened(Table, Model, nullptr);
 		Table.Stops.Apply(Model, Data, TConstArrayView<int32>(), /*bAlive=*/false, [](int32, double) {});
+		VoteNoSlip(Table, Model, Data);
 		return;
 	}
 	StepDrives(Table, Model, Data, Dt);
@@ -908,6 +927,32 @@ void FRammsMujocoActuationBackend::StepTable(FDriveTable& Table, mjModel_* Model
 	// with a stiff loop dropped in this step already a plain motor again.
 	AMjArticulation* const Art = Table.Articulation;
 	Table.Stops.Apply(Model, Data, Art->GetOwnedActuatorIds(), /*bAlive=*/true, [Art](int32 Id, double Control) { Art->StageInternalControl(Id, Control); });
+	// Then the scene's noslip pass, from the brakes as they stand for this step.
+	VoteNoSlip(Table, Model, Data);
+}
+
+void FRammsMujocoActuationBackend::VoteNoSlip(FDriveTable& Table, mjModel_* Model, const mjData_* Data)
+{
+	// (RammsMjNoSlip.h.) A stop brake is one Apply closed for this step; a drive's, one StepBrakes raised in this
+	// model. A table gone (or not yet driving an articulation) votes no, every step.
+	const int32 Mode = CVarRammsMjBrakeNoSlip.GetValueOnAnyThread();
+	const bool	bAlive = Table.bAlive && Table.Articulation != nullptr;
+	const bool	bStopBrake = Mode > 0 && bAlive && Table.Stops.AnyBrakeWritten(Model);
+	bool		bHoldBrake = false;
+	if (Mode >= 2 && bAlive && !bStopBrake)
+	{
+		for (const TPair<FName, FPhysicsBrake>& Pair : Table.Brakes)
+		{
+			if (Pair.Value.bEngaged && Pair.Value.RaisedIn == Model)
+			{
+				bHoldBrake = true;
+				break;
+			}
+		}
+	}
+	const int32	 Iterations = FMath::Max(0, CVarRammsMjBrakeNoSlipIterations.GetValueOnAnyThread());
+	const double Tolerance = FMath::Max(0.0, static_cast<double>(CVarRammsMjBrakeNoSlipTolerance.GetValueOnAnyThread()));
+	RammsMjNoSlip::FVotes::Get().Vote(Model, Data->time, &Table, RammsMjNoSlip::Wants(Mode, bAlive, bStopBrake, bHoldBrake), Iterations, Tolerance);
 }
 
 void FRammsMujocoActuationBackend::ReadBrakeLoads(FDriveTable& Table, const mjModel_* Model, const mjData_* Data)

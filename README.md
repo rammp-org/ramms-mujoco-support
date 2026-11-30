@@ -78,6 +78,45 @@ Not carried:
 - a second joint in one body
 - geoms that exist only in the compiled model
 
+## Braked wheels on MuJoCo: the noslip pass
+
+MuJoCo's contact friction is a soft constraint that acts on velocity only, so a contact carrying a steady sideways
+load slides at a steady speed: the load times the constraint's regulariser over its damping. A robot stopped on a
+slope with its wheel brakes closed does not turn its wheels, but its tyres slide on the ground: stopped, RAMMP Gen1
+crept 0.2 to 1.1 cm a minute on the level courses' 6 to 12 deg slopes, for as long as it was left, where a real one
+at the friction it is given (1.0; it needs 0.14 to 0.35) would stand.
+
+So while a robot's stop brakes are closed the MuJoCo backend switches on MuJoCo's noslip pass
+(`opt.noslip_iterations` / `noslip_tolerance`), which solves the friction rows again after the main solve, without the
+regulariser and inside the same friction cones: the contacts' friction and the joints' friction loss (the brakes). A
+load inside its cone holds; one past it slides as dry friction does, so a brake rated too low for the slope still
+slips and a tyre past its grip still slides. Stopped on the same slopes RAMMP Gen1 now moves under 0.01 cm a minute
+(0.04 to 0.05 heading down 8 deg; 0.13 cm in ten minutes heading down 12 deg), and its stops from speed are as
+before.
+
+| console variable | values | default |
+|---|---|---|
+| `Ramms.MuJoCo.BrakeNoSlip` | 0 never (MuJoCo as authored); 1 while a robot's stop brakes are closed (an emergency stop, a power loss, or the brakes left closed after one); 2 also while a drive holds its wheels braked (`SetMotorBrake`) | 1 |
+| `Ramms.MuJoCo.BrakeNoSlipIterations` | the pass's iterations while it is on (a model authored with more keeps its own) | 20 |
+| `Ramms.MuJoCo.BrakeNoSlipTolerance` | the pass's tolerance while it is on (a model authored with less keeps its own) | 1e-10 |
+
+At 1 a drive's own hold (a robot parked by its drive, a curb crossing holding wheels) still creeps as before. At 2
+it stands still too, but a robot held at rest then settles a little differently (its wheels no longer scrub into
+place), and the curb crossing planner, sensitive to the start it is given, refused one descent it plans at 1; so 2
+is for experiments until that is looked at.
+
+The pass is a scene option: it reaches every contact in the model and costs every physics step it runs, so it is
+on only while some robot asks for it and the model's own values are back once none does. Each robot's backend
+votes from its own pre-step callback every step (`RammsMjNoSlip.h`); the votes are kept per robot, so two robots
+releasing their brakes in either order leave it as it should be. At MuJoCo's default tolerance (1e-6) a braked
+wheel's own friction row is not solved out and the robot still creeps. The pass converges more slowly the lighter
+a braked wheel is against the load it carries; `Ramms.MuJoCo.BrakeNoSlipIterations` is the knob if a robot still
+creeps with it on.
+
+`Ramms.MuJoCo.Stop.NoSlipHoldsABrakedRobotOnASlope`, `...NoSlipIsPutBackOnRelease`,
+`...NoSlipStaysOnUntilEveryRobotLetsGo` and `...AnUnderratedBrakeStillSlipsUnderNoSlip` run it on a small
+compiled model (a braked box on four wheels on 12 deg).
+
 ## Choosing the engine per level
 
 The same articulation assets run on either engine; the level picks which. Put an

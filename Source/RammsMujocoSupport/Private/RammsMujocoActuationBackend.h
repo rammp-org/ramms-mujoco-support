@@ -84,7 +84,9 @@ public:
 	 *  robot's root body (FRammsVelocityServoExtras::bFollowLeg). */
 	virtual bool CanFollowLeg(FName MotorId) const override;
 	/** The force of the joint's friction-loss constraint in the last step's
-	 *  solve (the brake is that friction, raised), smoothed over a few steps. */
+	 *  solve (the brake is that friction, raised), smoothed over a few steps.
+	 *  (With the noslip pass on, Ramms.MuJoCo.BrakeNoSlip, the force that pass
+	 *  left: what the brake held with no give.) */
 	virtual bool GetMotorBrakeLoad(FName MotorId, float& OutTorque) const override;
 	/** URammsMjGroundSupportLibrary's reading: each wheel asked about and
 	 *  each other body that bears, with the surface it bears on. */
@@ -102,7 +104,9 @@ public:
 	 *  physics step -- a slope's pull, or the robot turning about the other
 	 *  wheel. The actuator's own command still acts (a motor holding a slope's
 	 *  pull, the brake the rest); a velocity loop on the motor is dropped, and
-	 *  SetVelocityDrive releases the brake. */
+	 *  SetVelocityDrive releases the brake. With Ramms.MuJoCo.BrakeNoSlip at 2
+	 *  (not the default) the scene's noslip pass is on while it is closed:
+	 *  without it the wheel's tyre creeps on the ground under a slope's pull. */
 	virtual bool SetMotorBrake(FName MotorId, bool bEngaged) override;
 
 	/** The motor's actuator force (times its gear: the joint's sense) recorded
@@ -125,7 +129,8 @@ public:
 	 * own brake does not open it). Every actuator the articulation owns that
 	 * the request does not name takes its Others. While a motor is stopped,
 	 * SetCommand, SetVelocityServo, SetPositionProfile and ReleaseMotor on it
-	 * do nothing.
+	 * do nothing. While a stop brake is closed the scene's noslip pass is on
+	 * (Ramms.MuJoCo.BrakeNoSlip 1 or 2; RammsMjNoSlip.h).
 	 */
 	virtual bool SetMotorStops(const FRammsStopRequest& Request, TArray<float>* OutHeldAt = nullptr) override;
 	virtual bool GetMotorStopState(FName MotorId, FRammsMotorStopState& Out) const override;
@@ -378,6 +383,9 @@ private:
 	static void StepBrakes(FDriveTable& Table, mjModel_* Model);
 	/** Each engaged brake's load, from the solve of the step just finished. */
 	static void ReadBrakeLoads(FDriveTable& Table, const mjModel_* Model, const mjData_* Data);
+	/** This robot's vote for the scene's noslip pass in the step about to run (RammsMjNoSlip.h,
+	 *  Ramms.MuJoCo.BrakeNoSlip): on while a stop brake or a drive's brake is closed. */
+	static void VoteNoSlip(FDriveTable& Table, mjModel_* Model, const mjData_* Data);
 	static void StepDrives(FDriveTable& Table, mjModel_* Model, const mjData_* Data, double Dt);
 	/** Puts back every actuator StepDrives made a servo that is not in Keep
 	 *  (null: every one). */
