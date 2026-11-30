@@ -141,6 +141,19 @@ namespace RammsMjHold
 
 		bool IsEmpty() const { return Stops.Num() == 0 && OthersMode == EMode::None; }
 
+		/** Whether the last Apply closed a stop brake in Model: a joint's friction raised (not a pin). */
+		bool AnyBrakeWritten(const mjModel* Model) const
+		{
+			for (const TPair<FString, FActuatorStop>& Pair : Stops)
+			{
+				if (Pair.Value.bWroteBrake && Pair.Value.BoundIn == Model)
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
 		/**
 		 * The robot is back at its start (a simulation reset under the stop): every pin is taken afresh where its joint
 		 * stands now, and what each was pinned at or given before is forgotten. Without it a pin taken before the reset

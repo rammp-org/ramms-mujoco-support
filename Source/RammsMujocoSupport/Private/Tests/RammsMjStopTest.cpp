@@ -961,4 +961,359 @@ bool FRammsMjStopAfterReset::RunTest(const FString& Parameters)
 	return true;
 }
 
+// The scene's noslip pass while a wheel brake is closed (RammsMjNoSlip.h), on small robots: a 40 kg box on four 8 kg
+// cylinder wheels on a plane, gravity tilted 12 deg along the robot so that the slope pulls each braked wheel's tyre
+// along the ground (3.7 N.m of the wheel's 100 N.m brake). Each robot's stop is kept and its vote cast around every
+// mj_step as the backend's pre-step callback keeps them, one robot after the other.
+namespace RammsMjNoSlipTest
+{
+	using namespace RammsMjHold;
+
+	/** That many robots (one or two), side by side 2 m apart; Option: more of the model's <option>. */
+	FString RobotsXml(int32 Robots, const TCHAR* Option)
+	{
+		const double Slope = FMath::DegreesToRadians(12.0);
+		FString		 Xml = FString::Printf(TEXT("<mujoco><option timestep='0.002' gravity='%.6f 0 %.6f' integrator='implicitfast' cone='elliptic' %s/><worldbody>")
+											   TEXT("<geom name='floor' type='plane' size='0 0 1'/>"),
+				 9.81 * FMath::Sin(Slope), -9.81 * FMath::Cos(Slope), Option);
+		FString		 Actuators;
+		for (int32 R = 0; R < Robots; ++R)
+		{
+			Xml += FString::Printf(TEXT("<body name='chassis%d' pos='0 %d 0.15'><freejoint/><geom type='box' size='0.3 0.2 0.05' mass='40'/>"), R, 2 * R);
+			const TCHAR* Corners[] = { TEXT("fl"), TEXT("fr"), TEXT("rl"), TEXT("rr") };
+			const double X[] = { 0.25, 0.25, -0.25, -0.25 };
+			const double Y[] = { 0.26, -0.26, 0.26, -0.26 };
+			for (int32 W = 0; W < 4; ++W)
+			{
+				Xml += FString::Printf(TEXT("<body pos='%.2f %.2f -0.05'><joint name='axle%d_%s' type='hinge' axis='0 1 0'/>")
+										   TEXT("<geom type='cylinder' size='0.1 0.03' euler='90 0 0' mass='8'/></body>"),
+					X[W], Y[W], R, Corners[W]);
+				Actuators += FString::Printf(TEXT("<motor name='wheel%d_%s' joint='axle%d_%s' ctrlrange='-50 50'/>"), R, Corners[W], R, Corners[W]);
+			}
+			Xml += TEXT("</body>");
+		}
+		return Xml + TEXT("</worldbody><actuator>") + Actuators + TEXT("</actuator></mujoco>");
+	}
+
+	/** The model compiled, with its data; freed with the scope. */
+	struct FRobots
+	{
+		mjModel*	  M = nullptr;
+		mjData*		  D = nullptr;
+		int32		  Count = 0;
+		TArray<int32> Wheels[2];
+		int32		  Root[2] = { INDEX_NONE, INDEX_NONE }; // each chassis' free joint's qpos
+		FRobots(int32 InRobots, const TCHAR* Option = TEXT(""))
+			: Count(InRobots)
+		{
+			char	Error[512] = {};
+			mjSpec* Spec = mj_parseXMLString(TCHAR_TO_UTF8(*RobotsXml(InRobots, Option)), nullptr, Error, sizeof(Error));
+			if (Spec)
+			{
+				M = mj_compile(Spec, nullptr);
+				mj_deleteSpec(Spec);
+			}
+			if (M)
+			{
+				D = mj_makeData(M);
+				for (int32 R = 0; R < Count && R < 2; ++R)
+				{
+					const int32 Body = mj_name2id(M, mjOBJ_BODY, TCHAR_TO_UTF8(*FString::Printf(TEXT("chassis%d"), R)));
+					Root[R] = Body >= 0 && M->body_jntnum[Body] > 0 ? M->jnt_qposadr[M->body_jntadr[Body]] : INDEX_NONE;
+					for (const TCHAR* Corner : { TEXT("fl"), TEXT("fr"), TEXT("rl"), TEXT("rr") })
+					{
+						Wheels[R].Add(mj_name2id(M, mjOBJ_ACTUATOR, TCHAR_TO_UTF8(*FString::Printf(TEXT("wheel%d_%s"), R, Corner))));
+					}
+				}
+			}
+		}
+		~FRobots()
+		{
+			if (D)
+			{
+				mj_deleteData(D);
+			}
+			if (M)
+			{
+				mj_deleteModel(M);
+			}
+		}
+		bool IsReady() const
+		{
+			if (!M || !D || Count < 1 || Count > 2)
+			{
+				return false;
+			}
+			for (int32 R = 0; R < Count; ++R)
+			{
+				if (Wheels[R].Num() != 4 || Wheels[R].Contains(INDEX_NONE) || Root[R] == INDEX_NONE)
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+		/** Robot R's chassis on the ground plane (m). */
+		FVector2D Place(int32 R) const { return FVector2D(D->qpos[Root[R]], D->qpos[Root[R] + 1]); }
+	};
+
+	/** Robot R's wheels switched off and braked (an emergency stop), each brake rated Nm. */
+	void Brake(FStopSet& Stops, int32 R, double Nm)
+	{
+		TArray<FActuatorStop> Named;
+		for (const TCHAR* Corner : { TEXT("fl"), TEXT("fr"), TEXT("rl"), TEXT("rr") })
+		{
+			FActuatorStop S;
+			S.Name = FString::Printf(TEXT("wheel%d_%s"), R, Corner);
+			S.Mode = EMode::Off;
+			S.bBrake = true;
+			S.BrakeTorque = Nm;
+			Named.Add(MoveTemp(S));
+		}
+		Stops.Set(MoveTemp(Named), EMode::None, false, NoSlipBrakeNm, {});
+	}
+
+	/** Steps with each robot's stop kept and its vote cast before each, robot 0 first. After(k): after each step. */
+	void Run(FRobots& C, FStopSet* Stops, RammsMjNoSlip::FVotes& Votes, int32 Mode, int32 Steps, TFunctionRef<void(int32)> After)
+	{
+		for (int32 k = 0; k < Steps; ++k)
+		{
+			for (int32 R = 0; R < C.Count; ++R)
+			{
+				Stops[R].ReadLoads(C.M, C.D);
+				Stops[R].Restore(C.M);
+				Stops[R].Apply(C.M, C.D, C.Wheels[R], /*bAlive=*/true, [&C](int32 Id, double Control) { C.D->ctrl[Id] = Control; });
+				Votes.Vote(C.M, C.D->time, &Stops[R], RammsMjNoSlip::Wants(Mode, true, Stops[R].AnyBrakeWritten(C.M), false), RammsMjNoSlip::DefaultIterations,
+					RammsMjNoSlip::DefaultTolerance);
+			}
+			mj_step(C.M, C.D);
+			After(k);
+		}
+	}
+
+	/** Creep (cm/min) of robot R over Seconds, from where it stands now. */
+	double Creep(FRobots& C, FStopSet* Stops, RammsMjNoSlip::FVotes& Votes, int32 Mode, int32 R, double Seconds)
+	{
+		const FVector2D From = C.Place(R);
+		Run(C, Stops, Votes, Mode, FMath::RoundToInt(Seconds / C.M->opt.timestep), [](int32) {});
+		return 100.0 * FVector2D::Distance(C.Place(R), From) * 60.0 / Seconds;
+	}
+} // namespace RammsMjNoSlipTest
+
+// Catches: the pass not switched on under a stop brake, or switched on without one; and a brake's load misread under it.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsMjNoSlipHolds, "Ramms.MuJoCo.Stop.NoSlipHoldsABrakedRobotOnASlope", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsMjNoSlipHolds::RunTest(const FString& Parameters)
+{
+	using namespace RammsMjNoSlipTest;
+	// Braked on the slope for 4 s (it settles), then 20 s measured: with the switch at 1 (the default) and at 0.
+	double		 Crept[2] = {};
+	double		 Load[2] = {};
+	bool		 bRead[2] = {};
+	int32		 MostIterations[2] = {};
+	const double Asked = 72.0 * 9.81 * FMath::Sin(FMath::DegreesToRadians(12.0)) / 4.0 * 0.1;
+	for (int32 Case = 0; Case < 2; ++Case)
+	{
+		const int32 Mode = Case == 0 ? 1 : 0;
+		FRobots		C(1);
+		if (!C.IsReady())
+		{
+			AddError(TEXT("the model did not compile"));
+			return false;
+		}
+		FStopSet			  Stops[1];
+		RammsMjNoSlip::FVotes Votes;
+		Brake(Stops[0], 0, 100.0);
+		Run(C, Stops, Votes, Mode, 2000, [&](int32) { MostIterations[Case] = FMath::Max(MostIterations[Case], C.M->opt.noslip_iterations); });
+		Crept[Case] = Creep(C, Stops, Votes, Mode, 0, 20.0);
+		const FActuatorStop* E = Stops[0].Stops.Find(TEXT("wheel0_fl"));
+		Load[Case] = E ? FMath::Abs(E->Load) : 0.0;
+		bRead[Case] = E && E->bLoadRead;
+	}
+	AddInfo(FString::Printf(TEXT("braked on 12 deg: %.4f cm/min with the pass, %.3f without; a front brake's load %.2f / %.2f N.m of %.2f asked"), Crept[0], Crept[1], Load[0], Load[1], Asked));
+	TestTrue(*FString::Printf(TEXT("with the pass (switch 1) a braked robot on 12 deg creeps under 0.01 cm/min (%.4f)"), Crept[0]), Crept[0] < 0.01);
+	TestTrue(*FString::Printf(TEXT("with the switch at 0 it creeps over 0.3 cm/min, as MuJoCo's soft friction gives (%.3f)"), Crept[1]), Crept[1] > 0.3);
+	TestTrue(*FString::Printf(TEXT("...and the model's noslip pass is never touched then (most iterations %d)"), MostIterations[1]), MostIterations[1] == 0);
+	TestTrue(*FString::Printf(TEXT("with it, it is on (%d iterations)"), MostIterations[0]), MostIterations[0] == RammsMjNoSlip::DefaultIterations);
+	// (Each wheel carries about a quarter: 3.7 N.m, the same with the pass and without.)
+	TestTrue(*FString::Printf(TEXT("the brake's load is read under the pass, near its share of the slope's pull (%.2f N.m for about %.2f)"), Load[0], Asked),
+		bRead[0] && Load[0] > 0.5 * Asked && Load[0] < 1.5 * Asked);
+	TestTrue(*FString::Printf(TEXT("...as it is without the pass (%.2f against %.2f N.m)"), Load[0], Load[1]), bRead[1] && FMath::IsNearlyEqual(Load[0], Load[1], 0.15 * Load[1]));
+	return true;
+}
+
+// Catches: the model's own noslip values not put back once the brakes open (or put back at MuJoCo's defaults rather
+// than the model's), a model authored with more than the pass asks for lowered, and a value set from elsewhere while
+// the pass is on lost.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsMjNoSlipRelease, "Ramms.MuJoCo.Stop.NoSlipIsPutBackOnRelease", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsMjNoSlipRelease::RunTest(const FString& Parameters)
+{
+	using namespace RammsMjNoSlipTest;
+	const auto Nothing = [](int32) {};
+	// Authored 3 iterations at 1e-7: raised to 20 at 1e-10 while braked, back to 3 at 1e-7 the step after the release.
+	{
+		FRobots C(1, TEXT("noslip_iterations='3' noslip_tolerance='1e-7'"));
+		if (!C.IsReady())
+		{
+			AddError(TEXT("the model did not compile"));
+			return false;
+		}
+		FStopSet			  Stops[1];
+		RammsMjNoSlip::FVotes Votes;
+		Run(C, Stops, Votes, 2, 10, Nothing);
+		TestTrue(TEXT("no brake: the model's own (3, 1e-7)"), C.M->opt.noslip_iterations == 3 && C.M->opt.noslip_tolerance == 1e-7 && !Votes.IsRaised(C.M));
+		Brake(Stops[0], 0, 100.0);
+		Run(C, Stops, Votes, 2, 10, Nothing);
+		TestTrue(*FString::Printf(TEXT("braked: raised (%d, %.0e)"), C.M->opt.noslip_iterations, C.M->opt.noslip_tolerance),
+			C.M->opt.noslip_iterations == 20 && C.M->opt.noslip_tolerance == 1e-10 && Votes.IsRaised(C.M));
+		// Set from elsewhere while raised (the simulate panel, a remote client): taken as the model's own from then on.
+		C.M->opt.noslip_iterations = 7;
+		Run(C, Stops, Votes, 2, 1, Nothing);
+		TestTrue(*FString::Printf(TEXT("set from elsewhere while raised: raised again over it (%d, %.0e)"), C.M->opt.noslip_iterations, C.M->opt.noslip_tolerance),
+			C.M->opt.noslip_iterations == 20 && C.M->opt.noslip_tolerance == 1e-10);
+		Stops[0].Set({}, EMode::None, false, NoSlipBrakeNm, {});
+		Run(C, Stops, Votes, 2, 1, Nothing);
+		TestTrue(*FString::Printf(TEXT("the step after the release: the model's own again, the one set meanwhile (%d, %.0e)"), C.M->opt.noslip_iterations, C.M->opt.noslip_tolerance),
+			C.M->opt.noslip_iterations == 7 && C.M->opt.noslip_tolerance == 1e-7 && !Votes.IsRaised(C.M));
+		// Not raised, a value set from elsewhere is the model's own the next time it is raised.
+		C.M->opt.noslip_iterations = 4;
+		Brake(Stops[0], 0, 100.0);
+		Run(C, Stops, Votes, 2, 5, Nothing);
+		Stops[0].Set({}, EMode::None, false, NoSlipBrakeNm, {});
+		Run(C, Stops, Votes, 2, 1, Nothing);
+		TestTrue(*FString::Printf(TEXT("braked and let go again: back to the value set while it was off (%d)"), C.M->opt.noslip_iterations), C.M->opt.noslip_iterations == 4);
+	}
+	// Authored with more than the pass asks (50 iterations at 1e-12): kept as authored throughout.
+	{
+		FRobots C(1, TEXT("noslip_iterations='50' noslip_tolerance='1e-12'"));
+		if (!C.IsReady())
+		{
+			AddError(TEXT("the model did not compile"));
+			return false;
+		}
+		FStopSet			  Stops[1];
+		RammsMjNoSlip::FVotes Votes;
+		Brake(Stops[0], 0, 100.0);
+		Run(C, Stops, Votes, 2, 10, Nothing);
+		TestTrue(*FString::Printf(TEXT("a model authored with more is not lowered (%d, %.0e)"), C.M->opt.noslip_iterations, C.M->opt.noslip_tolerance),
+			C.M->opt.noslip_iterations == 50 && C.M->opt.noslip_tolerance == 1e-12);
+		Stops[0].Set({}, EMode::None, false, NoSlipBrakeNm, {});
+		Run(C, Stops, Votes, 2, 1, Nothing);
+		TestTrue(TEXT("...nor after"), C.M->opt.noslip_iterations == 50 && C.M->opt.noslip_tolerance == 1e-12);
+	}
+	// The switch at 0: a braked robot's model is never touched.
+	{
+		FRobots C(1, TEXT("noslip_iterations='3' noslip_tolerance='1e-7'"));
+		if (!C.IsReady())
+		{
+			AddError(TEXT("the model did not compile"));
+			return false;
+		}
+		FStopSet			  Stops[1];
+		RammsMjNoSlip::FVotes Votes;
+		Brake(Stops[0], 0, 100.0);
+		Run(C, Stops, Votes, 0, 10, Nothing);
+		TestTrue(TEXT("switch 0, braked: the model's own (3, 1e-7)"), C.M->opt.noslip_iterations == 3 && C.M->opt.noslip_tolerance == 1e-7 && !Votes.IsRaised(C.M));
+	}
+	return true;
+}
+
+// Catches: one robot letting go switching the pass off under another that is still braked (a save and restore per
+// robot), in either order; a vote kept from a callback that no longer runs, or from before a reset.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsMjNoSlipTwo, "Ramms.MuJoCo.Stop.NoSlipStaysOnUntilEveryRobotLetsGo", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsMjNoSlipTwo::RunTest(const FString& Parameters)
+{
+	using namespace RammsMjNoSlipTest;
+	const auto Nothing = [](int32) {};
+	for (int32 First = 0; First < 2; ++First)
+	{
+		const int32 Second = 1 - First;
+		FRobots		C(2);
+		if (!C.IsReady())
+		{
+			AddError(TEXT("the model did not compile"));
+			return false;
+		}
+		FStopSet			  Stops[2];
+		RammsMjNoSlip::FVotes Votes;
+		Brake(Stops[0], 0, 100.0);
+		Brake(Stops[1], 1, 100.0);
+		Run(C, Stops, Votes, 2, 2000, Nothing);
+		// Robot First lets go; Second still braked: on, and Second still does not creep.
+		Stops[First].Set({}, EMode::None, false, NoSlipBrakeNm, {});
+		Run(C, Stops, Votes, 2, 1, Nothing);
+		const bool	 bOnAfterOne = C.M->opt.noslip_iterations == 20 && Votes.IsRaised(C.M);
+		const double Crept = Creep(C, Stops, Votes, 2, Second, 10.0);
+		TestTrue(*FString::Printf(TEXT("robot %d let go first: still on for robot %d (%d iterations)"), First, Second, C.M->opt.noslip_iterations), bOnAfterOne);
+		TestTrue(*FString::Printf(TEXT("...which still stands (%.4f cm/min)"), Crept), Crept < 0.01);
+		Stops[Second].Set({}, EMode::None, false, NoSlipBrakeNm, {});
+		Run(C, Stops, Votes, 2, 1, Nothing);
+		TestTrue(*FString::Printf(TEXT("both let go (robot %d last): the model's own (%d)"), Second, C.M->opt.noslip_iterations), C.M->opt.noslip_iterations == 0 && !Votes.IsRaised(C.M));
+	}
+	// Votes alone, on one compiled model: a voter that stops voting (its callback gone) is forgotten after a while; one
+	// from before a reset (its time later than the step's) is not counted.
+	{
+		FRobots C(1);
+		if (!C.IsReady())
+		{
+			AddError(TEXT("the model did not compile"));
+			return false;
+		}
+		RammsMjNoSlip::FVotes Votes;
+		int32				  A = 0, B = 0;
+		Votes.Vote(C.M, 5.0, &A, true, 20, 1e-10);
+		Votes.Vote(C.M, 5.0, &B, false, 20, 1e-10);
+		TestTrue(TEXT("one of two wants it: on"), C.M->opt.noslip_iterations == 20);
+		Votes.Vote(C.M, 5.5, &B, false, 20, 1e-10);
+		TestTrue(TEXT("...half a second on, A not heard from: still on"), C.M->opt.noslip_iterations == 20);
+		Votes.Vote(C.M, 6.0 + 1e-6, &B, false, 20, 1e-10);
+		TestTrue(*FString::Printf(TEXT("...past %.1f s not heard from: forgotten, off (%d)"), RammsMjNoSlip::StaleSeconds, C.M->opt.noslip_iterations),
+			C.M->opt.noslip_iterations == 0 && !Votes.IsRaised(C.M));
+		Votes.Vote(C.M, 5.0, &A, true, 20, 1e-10);
+		Votes.Vote(C.M, 0.0, &B, false, 20, 1e-10);
+		TestTrue(TEXT("a reset (the clock back to 0): A's vote from before it is not counted"), C.M->opt.noslip_iterations == 0);
+		Votes.Vote(C.M, 0.0, &A, true, 20, 1e-10);
+		TestTrue(TEXT("...until A votes again in that step"), C.M->opt.noslip_iterations == 20);
+		Votes.Vote(C.M, 0.002, &A, false, 20, 1e-10);
+		TestTrue(TEXT("...and off once it lets go"), C.M->opt.noslip_iterations == 0 && !Votes.IsRaised(C.M));
+	}
+	return true;
+}
+
+// Catches: the pass holding a brake that is rated under its load (it must still slip at the rate it did), and the
+// switch's modes.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsMjNoSlipUnderrated, "Ramms.MuJoCo.Stop.AnUnderratedBrakeStillSlipsUnderNoSlip", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsMjNoSlipUnderrated::RunTest(const FString& Parameters)
+{
+	using namespace RammsMjNoSlipTest;
+	// 2 N.m brakes under 3.7 N.m each: the robot runs down the slope, the same with the pass as without.
+	double Gone[2] = {};
+	int32  On[2] = {};
+	for (int32 Case = 0; Case < 2; ++Case)
+	{
+		const int32 Mode = Case == 0 ? 2 : 0;
+		FRobots		C(1);
+		if (!C.IsReady())
+		{
+			AddError(TEXT("the model did not compile"));
+			return false;
+		}
+		FStopSet			  Stops[1];
+		RammsMjNoSlip::FVotes Votes;
+		Brake(Stops[0], 0, 2.0);
+		const FVector2D From = C.Place(0);
+		Run(C, Stops, Votes, Mode, 1000, [](int32) {});
+		Gone[Case] = 100.0 * FVector2D::Distance(C.Place(0), From);
+		On[Case] = C.M->opt.noslip_iterations;
+	}
+	TestTrue(*FString::Printf(TEXT("a 2 N.m brake under 3.7 N.m slips with the pass on (%d iterations): %.1f cm in 2 s"), On[0], Gone[0]), On[0] == 20 && Gone[0] > 50.0);
+	TestTrue(*FString::Printf(TEXT("...as far as without it (%.1f against %.1f cm)"), Gone[0], Gone[1]), FMath::IsNearlyEqual(Gone[0], Gone[1], 0.02 * Gone[1]));
+	// The switch: 0 never; 1 under a stop brake; 2 under a stop brake or a drive's; a robot gone never.
+	using RammsMjNoSlip::Wants;
+	TestTrue(TEXT("switch 0: never"), !Wants(0, true, true, true));
+	TestTrue(TEXT("switch 1: a stop brake, not a drive's"), Wants(1, true, true, false) && !Wants(1, true, false, true));
+	TestTrue(TEXT("switch 2: either"), Wants(2, true, true, false) && Wants(2, true, false, true) && !Wants(2, true, false, false));
+	TestTrue(TEXT("a robot gone: never"), !Wants(2, false, true, true) && !Wants(1, false, true, false));
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS
