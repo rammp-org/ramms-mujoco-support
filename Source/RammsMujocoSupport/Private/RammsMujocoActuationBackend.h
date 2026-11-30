@@ -55,6 +55,8 @@ public:
 	virtual void  SetCommand(FName MotorId, float Value) override;
 	virtual float GetValue(FName MotorId) const override;
 	virtual float GetVelocity(FName MotorId) const override;
+	/** A slide's joint (GetValue in cm). */
+	virtual bool  IsMotorLinear(FName MotorId) const override;
 	virtual bool  ReleaseMotor(FName MotorId) override;
 	virtual bool  GetMotorTransform(FName MotorId, FTransform& OutWorld) const override;
 	/** mjData::time as of the last snapshot the engine stepping this articulation

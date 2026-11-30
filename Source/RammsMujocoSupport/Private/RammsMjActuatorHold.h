@@ -89,6 +89,9 @@ namespace RammsMjHold
 		double PinForceHi = TNumericLimits<double>::Max();
 		/** One of the robot's actuators that has no entry of its own (FStopSet's Others). */
 		bool bOther = false;
+		/** Its next pin is taken where its joint stands, whatever kind of hold it is (FStopSet::Retake: a simulation
+		 *  reset put the robot back at its start). */
+		bool bWhereItStands = false;
 
 		// --- kept by FStopSet on the physics thread ---
 		const mjModel* BoundIn = nullptr;
@@ -132,15 +135,43 @@ namespace RammsMjHold
 		bool		  bOthersNoSlip = false;
 		double		  OthersBrakeTorque = NoSlipBrakeNm;
 		TSet<FString> OthersWithoutBrake;
+		/** A simulation reset since the stop was last asked afresh (Retake): a place given meanwhile was given for the
+		 *  robot as it stood before the reset, and is not taken. */
+		bool bResetSeen = false;
 
 		bool IsEmpty() const { return Stops.Num() == 0 && OthersMode == EMode::None; }
 
+		/**
+		 * The robot is back at its start (a simulation reset under the stop): every pin is taken afresh where its joint
+		 * stands now, and what each was pinned at or given before is forgotten. Without it a pin taken before the reset
+		 * would drive its joint from the start back to where it was held.
+		 */
+		void Retake()
+		{
+			for (TPair<FString, FActuatorStop>& Pair : Stops)
+			{
+				FActuatorStop& E = Pair.Value;
+				E.bPinTaken = false;
+				E.Command = NAN;
+				E.bWhereItStands = true;
+			}
+		}
+
 		/** Replace the whole stop. An entry already in force keeps what it is pinned at unless its Command says
-		 *  otherwise; an entry no longer asked for is lifted on the next step. */
+		 *  otherwise; an entry no longer asked for is lifted on the next step. bWhereTheyStand: every pin taken afresh
+		 *  where its joint stands, as Retake (the robot base after a simulation reset). */
 		void Set(TArray<FActuatorStop>&& Named, EMode InOthersMode, bool bInOthersBrake, double InOthersBrakeTorque, TSet<FString>&& InOthersWithoutBrake,
-			bool bInOthersNoSlip = false)
+			bool bInOthersNoSlip = false, bool bWhereTheyStand = false)
 		{
 			bOthersNoSlip = bInOthersNoSlip;
+			if (bResetSeen && !bWhereTheyStand)
+			{
+				// (Asked by a caller that has not seen the reset yet: the places it names are from before it.)
+				for (FActuatorStop& New : Named)
+				{
+					New.Command = NAN;
+				}
+			}
 			TSet<FString> Asked;
 			for (FActuatorStop& New : Named)
 			{
@@ -191,6 +222,14 @@ namespace RammsMjHold
 			bOthersBrake = bInOthersBrake;
 			OthersBrakeTorque = InOthersBrakeTorque;
 			OthersWithoutBrake = MoveTemp(InOthersWithoutBrake);
+			if (bWhereTheyStand)
+			{
+				Retake();
+			}
+			if (bWhereTheyStand || (Named.Num() == 0 && InOthersMode == EMode::None && !bInOthersBrake))
+			{
+				bResetSeen = false; // asked afresh since the reset (or nothing held any more)
+			}
 		}
 
 		/** After a step, before Restore: what each closed stop brake carried in it. */
@@ -418,7 +457,7 @@ namespace RammsMjHold
 							// by a good way in the middle of a move, and held at that command it would run on to
 							// it after the stop.)
 							const bool bRateServo = E.BiasPrm[1] == 0.0 && E.BiasPrm[2] < 0.0;
-							const bool bWhereItStands = bBrakePin || (E.bOther && E.bHoldsPosition);
+							const bool bWhereItStands = bBrakePin || ((E.bOther || E.bWhereItStands) && E.bHoldsPosition);
 							E.Pin = FMath::IsFinite(E.Command) ? E.Command
 															   : (bWhereItStands ? StandingControl(Model, Data, E, StandingForce(Model, Data, E))
 																				 : (bRateServo ? 0.0 : Data->ctrl[E.Id]));
@@ -435,6 +474,7 @@ namespace RammsMjHold
 								E.Pin = FMath::Clamp(E.Pin, Model->actuator_ctrlrange[2 * E.Id], Model->actuator_ctrlrange[2 * E.Id + 1]);
 							}
 							E.bPinTaken = true;
+							E.bWhereItStands = false; // (once: taken where it stood at the start)
 						}
 						Gain[0] = 0.0;
 						Bias[0] = E.BiasPrm[0] + E.GainPrm[0] * E.Pin;

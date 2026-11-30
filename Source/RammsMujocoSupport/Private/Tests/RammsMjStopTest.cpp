@@ -897,4 +897,68 @@ bool FRammsMjStopOtherWhereItStands::RunTest(const FString& Parameters)
 	return true;
 }
 
+// Catches: a simulation reset under a stop that stays (a person's) leaving each pin where the joint was held before the
+// reset, so that from its start the joint is driven back there (a run's worth of travel); a place named by a caller that
+// has not seen the reset yet taken over where it stands; and the law's rest read wrong for a joint the stop left free.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsMjStopAfterReset, "Ramms.MuJoCo.Stop.AResetUnderAStopHoldsWhereItStandsAtTheStart", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FRammsMjStopAfterReset::RunTest(const FString& Parameters)
+{
+	using namespace RammsMjStopTest;
+	const auto Nothing = [](int32) {};
+	// The shoulder held at 0.8 rad (named, under power) and the elbow at 0.6 (one of the Others); then the model reset to
+	// its start (every joint at 0) under the same stop. bRetake: as the backend does once its clock has gone back.
+	const auto Case = [&](bool bRetake, bool bStaleAsk, double& OutShoulder, double& OutElbow) {
+		FCompiled C;
+		if (!C.IsReady())
+		{
+			return false;
+		}
+		const int32 All[] = { C.Shoulder, C.Axle, C.Elbow };
+		FStopSet	Stops;
+		C.D->ctrl[C.Shoulder] = 0.8;
+		C.D->ctrl[C.Elbow] = 0.6;
+		Run(C, Stops, 1500, All, Nothing, Nothing);
+		Stops.Set({ Named(TEXT("shoulder_servo"), EMode::Hold, false, NoSlipBrakeNm, 0.8) }, EMode::Hold, false, NoSlipBrakeNm, {});
+		Run(C, Stops, 200, All, Nothing, Nothing);
+		mj_resetData(C.M, C.D);
+		mj_forward(C.M, C.D);
+		if (bRetake)
+		{
+			Stops.Retake();
+			Stops.bResetSeen = true;
+		}
+		if (bStaleAsk)
+		{
+			// The robot base, not yet aware of the reset, asks the same stop again with the place it gave before.
+			Stops.Set({ Named(TEXT("shoulder_servo"), EMode::Hold, false, NoSlipBrakeNm, 0.8) }, EMode::Hold, false, NoSlipBrakeNm, {});
+		}
+		Run(C, Stops, 1000, All, Nothing, Nothing);
+		OutShoulder = C.Q(C.Shoulder);
+		OutElbow = C.Q(C.Elbow);
+		return true;
+	};
+	double ShoulderOld = 0.0, ElbowOld = 0.0, Shoulder = 0.0, Elbow = 0.0, ShoulderStale = 0.0, ElbowStale = 0.0;
+	if (!Case(false, false, ShoulderOld, ElbowOld) || !Case(true, false, Shoulder, Elbow) || !Case(true, true, ShoulderStale, ElbowStale))
+	{
+		AddError(TEXT("the model did not compile"));
+		return false;
+	}
+	TestTrue(*FString::Printf(TEXT("kept as it was, the reset joints are driven back to where they were held (%.3f, %.3f rad)"), ShoulderOld, ElbowOld), ShoulderOld > 0.6 && ElbowOld > 0.4);
+	TestTrue(*FString::Printf(TEXT("taken afresh: each held where it stands at the start (%.4f, %.4f rad)"), Shoulder, Elbow), FMath::Abs(Shoulder) < 0.05 && FMath::Abs(Elbow) < 0.05);
+	TestTrue(*FString::Printf(TEXT("...and a place asked by a caller that has not seen the reset is not taken (%.4f, %.4f rad)"), ShoulderStale, ElbowStale),
+		FMath::Abs(ShoulderStale) < 0.05 && FMath::Abs(ElbowStale) < 0.05);
+	// The law's rest: for a position servo, its joint where it stands.
+	{
+		FCompiled			  C;
+		const int32			  Ids[] = { C.Shoulder };
+		RammsMjArmLaws::FLaws Laws;
+		Laws.Read(C.M, Ids);
+		C.D->qpos[C.M->jnt_qposadr[C.M->actuator_trnid[2 * C.Shoulder]]] = 0.37;
+		mj_forward(C.M, C.D);
+		double Rest = 0.0;
+		TestTrue(*FString::Printf(TEXT("a servo's rest where it stands (%.4f for 0.37)"), Rest), Laws.RestingAt(C.M, C.D, C.Shoulder, 0, Rest) && FMath::IsNearlyEqual(Rest, 0.37, 1e-9));
+	}
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

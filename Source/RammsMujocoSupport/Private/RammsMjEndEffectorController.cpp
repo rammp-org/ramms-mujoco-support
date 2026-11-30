@@ -177,6 +177,15 @@ void URammsMjEndEffectorController::Bind(mjModel* m, mjData* d, const TMap<int32
 		ArmGain = MoveTemp(Laws.Gain);
 		ArmBias0 = MoveTemp(Laws.Bias0);
 		ArmBias1 = MoveTemp(Laws.Bias1);
+		RammsMjArmLaws::FLaws Grip;
+		if (GripActId >= 0 && GripActId < m->nu)
+		{
+			const int32 GripIds[1] = { GripActId };
+			Grip.Read(m, GripIds);
+		}
+		GripGain = MoveTemp(Grip.Gain);
+		GripBias0 = MoveTemp(Grip.Bias0);
+		GripBias1 = MoveTemp(Grip.Bias1);
 	}
 
 	// Base frame = what carries the arm. Mounted on a robot (its root under another body): that body, so the
@@ -334,10 +343,30 @@ void URammsMjEndEffectorController::ComputeAndApply(mjModel* m, mjData* d, uint8
 			Laws.Bias1 = ArmBias1;
 			for (int32 j = 0; j < ArmActIds.Num() && j < ArmCmd.Num(); ++j)
 			{
+				// What holds it where it stands, begun from as the stop lifts; a joint the stop leaves free (switched off
+				// with no power-off brake), where it stands -- not the command it had before the stop, a move ahead of it,
+				// which it would be driven back to as the power comes back. (Neither, its law as authored again: the stop
+				// lifting in this step, its command what held it.)
 				double Pin = 0.0;
-				if (Laws.PinnedAt(m, ArmActIds[j], j, Pin))
-					ArmCmd[j] = Pin; // what holds it where it stands: begun from as the stop lifts
+				if (Laws.PinnedAt(m, ArmActIds[j], j, Pin) || (Laws.IsSwitchedOff(m, ArmActIds[j], j) && Laws.RestingAt(m, d, ArmActIds[j], j, Pin)))
+					ArmCmd[j] = Pin;
 				d->ctrl[ArmActIds[j]] = (mjtNum)ArmCmd[j];
+			}
+			// The gripper alike: held where the stop holds it (or where it stands, left free), and that is its grip from
+			// here, until a grip is asked after the stop -- not the grip it was closing to as the stop latched.
+			if (GripActId >= 0 && GripActId < m->nu)
+			{
+				RammsMjArmLaws::FLaws Grip;
+				Grip.Gain = GripGain;
+				Grip.Bias0 = GripBias0;
+				Grip.Bias1 = GripBias1;
+				double	   GripPin = 0.0;
+				FScopeLock Lock(&TargetMutex);
+				if (Grip.PinnedAt(m, GripActId, 0, GripPin) || (Grip.IsSwitchedOff(m, GripActId, 0) && Grip.RestingAt(m, d, GripActId, 0, GripPin)))
+				{
+					GripCtrl = GripPin;
+				}
+				d->ctrl[GripActId] = (mjtNum)GripCtrl;
 			}
 			return;
 		}
@@ -699,7 +728,17 @@ void URammsMjEndEffectorController::SetGrip(float Value01)
 {
 	const float v = FMath::Clamp(Value01, 0.0f, 1.0f);
 	FScopeLock Lock(&TargetMutex);
+	if (bStopHeld)
+	{
+		return; // the robot is stopped: the gripper is held where it stands, and a grip asked now is not taken
+	}
 	GripCtrl = FMath::Lerp(GripCtrlRange.X, GripCtrlRange.Y, v);
+}
+
+bool URammsMjEndEffectorController::IsStopHeld() const
+{
+	FScopeLock Lock(&TargetMutex);
+	return bStopHeld;
 }
 
 void URammsMjEndEffectorController::ResyncTargetToCurrentPose()

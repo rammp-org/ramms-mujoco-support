@@ -55,5 +55,35 @@ namespace RammsMjArmLaws
 			OutPin = (Model->actuator_biasprm[Id * mjNBIAS] - Bias0[Index]) / Gain[Index];
 			return true;
 		}
+
+		/** Actuator Id (the Index-th read) is switched off in Model now: its gain and bias zeroed (a stop that leaves it
+		 *  free, with no brake), not pinned and not its law as authored (a stop lifting). */
+		bool IsSwitchedOff(const mjModel* Model, int32 Id, int32 Index) const
+		{
+			if (!Model || Id < 0 || Id >= Model->nu || !Gain.IsValidIndex(Index) || FMath::Abs(Gain[Index]) < 1e-12 || Bias1[Index] == 0.0)
+			{
+				return false;
+			}
+			return Model->actuator_gainprm[Id * mjNGAIN] == 0.0 && Model->actuator_biasprm[Id * mjNBIAS] == 0.0 && Model->actuator_biasprm[Id * mjNBIAS + 1] == 0.0;
+		}
+
+		/** The control under which actuator Id's law as authored (the Index-th read) gives no force where it stands in
+		 *  Data (g0 ctrl + b0 + b1 length = 0; a position servo: its joint where it is), within its control's range. For
+		 *  one a stop has switched off and left free (no brake: IsSwitchedOff): commanded there as power comes back, it is
+		 *  not driven back to whatever it was commanded before the stop. False where its law has no gain or no length
+		 *  term. */
+		bool RestingAt(const mjModel* Model, const mjData* Data, int32 Id, int32 Index, double& OutControl) const
+		{
+			if (!Model || !Data || Id < 0 || Id >= Model->nu || !Gain.IsValidIndex(Index) || FMath::Abs(Gain[Index]) < 1e-12 || Bias1[Index] == 0.0)
+			{
+				return false;
+			}
+			OutControl = -(Bias0[Index] + Bias1[Index] * Data->actuator_length[Id]) / Gain[Index];
+			if (Model->actuator_ctrllimited[Id])
+			{
+				OutControl = FMath::Clamp(OutControl, Model->actuator_ctrlrange[2 * Id], Model->actuator_ctrlrange[2 * Id + 1]);
+			}
+			return true;
+		}
 	};
 } // namespace RammsMjArmLaws

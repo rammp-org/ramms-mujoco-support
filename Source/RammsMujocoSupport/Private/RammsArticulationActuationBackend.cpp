@@ -82,6 +82,12 @@ float FRammsChaosArticulationBackend::GetValue(FName MotorId) const
 	return bSlide ? Q * 100.0f : Q;
 }
 
+bool FRammsChaosArticulationBackend::IsMotorLinear(FName MotorId) const
+{
+	bool bSlide = false;
+	return !JointOf(MotorId, bSlide).IsNone() && bSlide;
+}
+
 float FRammsChaosArticulationBackend::GetVelocity(FName MotorId) const
 {
 	bool		bSlide = false;

@@ -25,6 +25,8 @@ public:
 	virtual void  SetCommand(FName MotorId, float Value) override;
 	virtual float GetValue(FName MotorId) const override;
 	virtual float GetVelocity(FName MotorId) const override;
+	/** A slide's joint (GetValue in cm). */
+	virtual bool  IsMotorLinear(FName MotorId) const override;
 	virtual bool  ReleaseMotor(FName MotorId) override;
 	virtual bool  GetMotorTransform(FName MotorId, FTransform& OutWorld) const override;
 	virtual bool  SetVelocityDrive(FName MotorId, float TargetRate, const FRammsVelocityGains& Gains,
@@ -72,6 +74,7 @@ public:
 	virtual void   SetCommand(FName MotorId, float Value) override { Active().SetCommand(MotorId, Value); }
 	virtual float  GetValue(FName MotorId) const override { return Active().GetValue(MotorId); }
 	virtual float  GetVelocity(FName MotorId) const override { return Active().GetVelocity(MotorId); }
+	virtual bool   IsMotorLinear(FName MotorId) const override { return Active().IsMotorLinear(MotorId); }
 	virtual bool   ReleaseMotor(FName MotorId) override { return Active().ReleaseMotor(MotorId); }
 	virtual bool   GetMotorTransform(FName MotorId, FTransform& OutWorld) const override { return Active().GetMotorTransform(MotorId, OutWorld); }
 	virtual double GetSimulationTime() const override { return Active().GetSimulationTime(); }

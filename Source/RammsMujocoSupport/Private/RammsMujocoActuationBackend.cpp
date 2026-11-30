@@ -240,6 +240,12 @@ float FRammsMujocoActuationBackend::GetVelocity(FName MotorId) const
 	return Trn->bSlide ? Vel * 100.0f : Vel;
 }
 
+bool FRammsMujocoActuationBackend::IsMotorLinear(FName MotorId) const
+{
+	const FTransmission* Trn = ResolveTransmission(MotorId);
+	return Trn && Trn->bSlide;
+}
+
 bool FRammsMujocoActuationBackend::ReleaseMotor(FName MotorId)
 {
 	// A MuJoCo actuator has no off switch: its ctrl is applied every step. So
@@ -849,6 +855,18 @@ void FRammsMujocoActuationBackend::StepTable(FDriveTable& Table, mjModel_* Model
 		{
 			Pair.Value.Count = 0;
 			Pair.Value.Head = 0;
+		}
+		if (!Table.Stops.IsEmpty())
+		{
+			// Under the robot's stop: what it holds is held where it stands at the start, from this very step -- pinned
+			// where it was held before, each joint would be driven back there -- and a stopped motor's profile (frozen
+			// on the place it held) goes with it. The robot base, once it sees the reset, keeps the stop or lifts it.
+			Table.Stops.Retake();
+			Table.Stops.bResetSeen = true;
+			for (const FName& MotorId : Table.StoppedMotors)
+			{
+				Table.Profiles.Remove(MotorId);
+			}
 		}
 	}
 	else if (Table.LastTime >= 0.0)
@@ -1793,8 +1811,10 @@ bool FRammsMujocoActuationBackend::SetMotorStops(const FRammsStopRequest& Reques
 		// (Switched off, its profile goes: behind a brake that does not slip it is pinned where its joint
 		// stands, not where its profile had its setpoint -- RammsMjActuatorHold.h.)
 		const bool bPinned = Entry.Stop == ERammsMotorStop::Hold;
-		if (Entry.Stop == ERammsMotorStop::Off)
+		if (Entry.Stop == ERammsMotorStop::Off || (Request.bWhereTheyStand && Entry.Stop != ERammsMotorStop::None))
 		{
+			// (Pinned afresh where it stands, after a simulation reset: not where a profile -- begun again from the
+			// start toward the place it held before -- has its setpoint.)
 			Table.Profiles.Remove(Entry.MotorId);
 		}
 		else if (bPinned && !FMath::IsFinite(Entry.Command))
@@ -1862,7 +1882,7 @@ bool FRammsMujocoActuationBackend::SetMotorStops(const FRammsStopRequest& Reques
 		OthersTorque = Request.Others.BrakeTorque;
 	}
 	Table.Stops.Set(MoveTemp(Named), ModeOf(Request.Others.Stop), Request.Others.bBrake, OthersTorque, MoveTemp(WithoutBrake),
-		/*bInOthersNoSlip=*/Request.Others.bBrake && !(Request.Others.BrakeTorque > 0.0f));
+		/*bInOthersNoSlip=*/Request.Others.bBrake && !(Request.Others.BrakeTorque > 0.0f), Request.bWhereTheyStand);
 	return true;
 }
 

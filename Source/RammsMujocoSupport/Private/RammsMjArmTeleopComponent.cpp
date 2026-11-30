@@ -129,18 +129,20 @@ void URammsMjArmTeleopComponent::TickComponent(float DeltaTime, ELevelTick TickT
 		}
 	}
 
-	// Gripper.
-	if (OpenGripperKey.IsValid() && PC->WasInputKeyJustPressed(OpenGripperKey))
+	// Gripper. (Not while the robot is stopped: the controller holds the gripper where it stands and takes no grip, so the
+	// state kept here for the toggle does not change either.)
+	const bool bGripTaken = !Controller->IsStopHeld();
+	if (bGripTaken && OpenGripperKey.IsValid() && PC->WasInputKeyJustPressed(OpenGripperKey))
 	{
 		Controller->OpenGripper();
 		bGripClosed = false;
 	}
-	if (CloseGripperKey.IsValid() && PC->WasInputKeyJustPressed(CloseGripperKey))
+	if (bGripTaken && CloseGripperKey.IsValid() && PC->WasInputKeyJustPressed(CloseGripperKey))
 	{
 		Controller->CloseGripper();
 		bGripClosed = true;
 	}
-	if (ToggleGripperKey.IsValid() && PC->WasInputKeyJustPressed(ToggleGripperKey))
+	if (bGripTaken && ToggleGripperKey.IsValid() && PC->WasInputKeyJustPressed(ToggleGripperKey))
 	{
 		bGripClosed = !bGripClosed;
 		Controller->SetGrip(bGripClosed ? 1.0f : 0.0f);

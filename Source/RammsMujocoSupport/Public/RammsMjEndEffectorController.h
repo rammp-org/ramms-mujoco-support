@@ -113,9 +113,15 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "EE IK")
 	void MoveTargetBy(FVector DeltaMeters, FRotator DeltaRotDeg, bool bLocalFrame);
 
-	/** Set grip: 0 = open, 1 = closed (mapped to the gripper actuator's ctrl range). */
+	/** Set grip: 0 = open, 1 = closed (mapped to the gripper actuator's ctrl range). Not while the robot is stopped
+	 *  (IsStopHeld): the gripper is held where it stands, and asked again afterwards it moves. */
 	UFUNCTION(BlueprintCallable, Category = "EE IK")
 	void SetGrip(float Value01);
+
+	/** The robot is stopped (its emergency stop, a power loss): the arm and the gripper are held where they stand,
+	 *  and nothing asked of them is taken. */
+	UFUNCTION(BlueprintPure, Category = "EE IK")
+	bool IsStopHeld() const;
 
 	UFUNCTION(BlueprintCallable, Category = "EE IK")
 	void OpenGripper() { SetGrip(0.0f); }
@@ -153,9 +159,10 @@ public:
 	// This controller writes the arm's controls itself, every physics step. A stop ends a stow under way (it is
 	// not taken up again: asked again, it stows). While the robot is stopped the backend holds each joint where it
 	// stands (pinned under an emergency stop, braked without power), whatever is written, and this controller takes
-	// what it is pinned at as its own command: no IK, no stow, and a target set meanwhile is not followed. After the
-	// stop the arm stays exactly there, on those commands, until it is asked to move (a target set or moved, a
-	// stow, a re-sync): then the IK target is taken from the pose the arm is in. After a power loss a joint that
+	// what it is pinned at as its own command -- where it stands, for one the stop leaves free (no power-off brake):
+	// no IK, no stow, and a target or a grip set meanwhile is not taken. After the stop the arm stays exactly there,
+	// on those commands, until it is asked to move (a target set or moved, a stow, a re-sync): then the IK target is
+	// taken from the pose the arm is in; the gripper likewise until a grip is asked. After a power loss a joint that
 	// moved while it had no power is commanded where it now stands, and the home pose is not applied.
 	virtual void OnRobotStopped(ERammsStopCause Cause) override;
 	virtual void OnRobotPowerRestored() override;
@@ -213,6 +220,10 @@ private:
 	TArray<double> ArmGain;
 	TArray<double> ArmBias0;
 	TArray<double> ArmBias1;
+	/** ...and the gripper's (one entry; none without a gripper). */
+	TArray<double> GripGain;
+	TArray<double> GripBias0;
+	TArray<double> GripBias1;
 
 	// Stowing (physics thread): the arm joints driven to HomeArmAngles in joint space, the IK paused.
 	bool bStowing = false;
