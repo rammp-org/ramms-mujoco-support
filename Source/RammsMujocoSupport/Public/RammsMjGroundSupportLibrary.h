@@ -95,6 +95,7 @@ struct RAMMSMUJOCOSUPPORT_API FRammsMjGroundSupport
  * wheels as carrying a fifth more than the robot weighs. So the first read for a robot starts a recorder on the
  * engine's physics thread that keeps every step's contacts for the last second of simulated time, and each read
  * averages them over the window it asks for, as a load cell filters (the first read returns the latest step alone).
+ * A debug view or a trace reads through PeekGroundSupport, which never changes what these reads give.
  */
 UCLASS()
 class RAMMSMUJOCOSUPPORT_API URammsMjGroundSupportLibrary : public UBlueprintFunctionLibrary
@@ -110,5 +111,15 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category = "Ramms|Ground Support")
 	static FRammsMjGroundSupport GetGroundSupport(const URammsRobotBaseComponent* Base, const TArray<FName>& WheelMotors,
+		float WindowSeconds = 0.05f);
+
+	/**
+	 * GetGroundSupport for a reader that only looks (a debug view, a development trace): it never changes what
+	 * GetGroundSupport gives anyone. It reads the recorder GetGroundSupport's readers of the same wheels share where
+	 * there is one; otherwise it keeps a recorder of its own, which no GetGroundSupport read is ever given and which
+	 * stops recording once it has not been read for a second of simulated time (its next read starts it again, as a
+	 * first read: the latest step alone). So a reader that looks once leaves no cost on the physics thread.
+	 */
+	static FRammsMjGroundSupport PeekGroundSupport(const URammsRobotBaseComponent* Base, const TArray<FName>& WheelMotors,
 		float WindowSeconds = 0.05f);
 };

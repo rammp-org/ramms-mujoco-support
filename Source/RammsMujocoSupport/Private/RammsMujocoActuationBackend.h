@@ -91,6 +91,9 @@ public:
 	/** URammsMjGroundSupportLibrary's reading: each wheel asked about and
 	 *  each other body that bears, with the surface it bears on. */
 	virtual bool GetGroundSupport(TConstArrayView<FName> WheelMotors, float WindowSeconds, FRammsGroundSupport& Out) const override;
+	/** URammsMjGroundSupportLibrary::PeekGroundSupport's: never changes what
+	 *  GetGroundSupport's readers are given. */
+	virtual bool PeekGroundSupport(TConstArrayView<FName> WheelMotors, float WindowSeconds, FRammsGroundSupport& Out) const override;
 	/** Steps the profile in the same pre-step callback, every physics step. */
 	virtual bool SetPositionProfile(FName MotorId, float Target, float MaxVelocity, float MaxAcceleration,
 		float StartFrom) override;

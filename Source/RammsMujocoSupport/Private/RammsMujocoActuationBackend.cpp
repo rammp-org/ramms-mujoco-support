@@ -435,41 +435,51 @@ bool FRammsMujocoActuationBackend::GetMotorBrakeLoad(FName MotorId, float& OutTo
 	return true;
 }
 
+namespace
+{
+	/** The library's reading as the backend interface gives it. */
+	bool ToGroundSupport(const FRammsMjGroundSupport& Read, TConstArrayView<FName> WheelMotors, FRammsGroundSupport& Out)
+	{
+		if (!Read.bValid || Read.Wheels.Num() != WheelMotors.Num())
+		{
+			return false;
+		}
+		Out = FRammsGroundSupport();
+		Out.MassKg = Read.MassKg;
+		Out.CentreOfMass = Read.CenterOfMass;
+		const auto Fill = [](const FRammsMjBodyContact& Body, FRammsWheelGround& W) {
+			W.bBearing = Body.Contacts > 0 && Body.NormalForceN > 0.0f;
+			W.NormalForceN = Body.NormalForceN;
+			W.Point = Body.Point;
+			W.Friction = Body.Friction;
+			W.Normal = Body.Normal;
+		};
+		for (const FRammsMjBodyContact& Wheel : Read.Wheels)
+		{
+			Fill(Wheel, Out.Wheels.AddDefaulted_GetRef());
+		}
+		// Every other body that bears, each with its own surface: the robot's wheels need not stand on one plane.
+		for (const FRammsMjBodyContact& Other : Read.Others)
+		{
+			if (Other.Contacts > 0 && Other.NormalForceN > 0.0f)
+			{
+				Fill(Other, Out.Others.AddDefaulted_GetRef());
+			}
+		}
+		return true;
+	}
+} // namespace
+
 bool FRammsMujocoActuationBackend::GetGroundSupport(TConstArrayView<FName> WheelMotors, float WindowSeconds, FRammsGroundSupport& Out) const
 {
 	const URammsRobotBaseComponent* Base = BaseComponent.Get();
-	if (!Base)
-	{
-		return false;
-	}
-	const FRammsMjGroundSupport Read = URammsMjGroundSupportLibrary::GetGroundSupport(Base, TArray<FName>(WheelMotors), WindowSeconds);
-	if (!Read.bValid || Read.Wheels.Num() != WheelMotors.Num())
-	{
-		return false;
-	}
-	Out = FRammsGroundSupport();
-	Out.MassKg = Read.MassKg;
-	Out.CentreOfMass = Read.CenterOfMass;
-	const auto Fill = [](const FRammsMjBodyContact& Body, FRammsWheelGround& W) {
-		W.bBearing = Body.Contacts > 0 && Body.NormalForceN > 0.0f;
-		W.NormalForceN = Body.NormalForceN;
-		W.Point = Body.Point;
-		W.Friction = Body.Friction;
-		W.Normal = Body.Normal;
-	};
-	for (const FRammsMjBodyContact& Wheel : Read.Wheels)
-	{
-		Fill(Wheel, Out.Wheels.AddDefaulted_GetRef());
-	}
-	// Every other body that bears, each with its own surface: the robot's wheels need not stand on one plane.
-	for (const FRammsMjBodyContact& Other : Read.Others)
-	{
-		if (Other.Contacts > 0 && Other.NormalForceN > 0.0f)
-		{
-			Fill(Other, Out.Others.AddDefaulted_GetRef());
-		}
-	}
-	return true;
+	return Base && ToGroundSupport(URammsMjGroundSupportLibrary::GetGroundSupport(Base, TArray<FName>(WheelMotors), WindowSeconds), WheelMotors, Out);
+}
+
+bool FRammsMujocoActuationBackend::PeekGroundSupport(TConstArrayView<FName> WheelMotors, float WindowSeconds, FRammsGroundSupport& Out) const
+{
+	const URammsRobotBaseComponent* Base = BaseComponent.Get();
+	return Base && ToGroundSupport(URammsMjGroundSupportLibrary::PeekGroundSupport(Base, TArray<FName>(WheelMotors), WindowSeconds), WheelMotors, Out);
 }
 
 bool FRammsMujocoActuationBackend::SetVelocityServo(FName MotorId, float TargetRate, const FRammsVelocityGains& Gains, float TorqueMin, float TorqueMax,

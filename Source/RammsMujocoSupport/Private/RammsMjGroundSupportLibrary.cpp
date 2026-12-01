@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "RammsMjGroundSupportLibrary.h"
+#include "RammsMjGroundSupportRecorder.h"
 #include "RammsMujocoActuationBackend.h"
 #include "RammsRobotBaseComponent.h"
 #include "MuJoCo/Core/AMjManager.h"
@@ -10,40 +11,10 @@
 #include "MuJoCo/Utils/URLabAxisConv.h"
 #include "mujoco/mujoco.h"
 
-namespace
+DEFINE_LOG_CATEGORY_STATIC(LogRammsMjGroundSupport, Log, All);
+
+namespace RammsMjGroundSupport
 {
-	/** The simulated time a recorder keeps, and so the longest window a read can average over (s). */
-	constexpr double KeepSeconds = 1.0;
-
-	/** One step's load on one robot body: a wheel's (Slot >= 0: its index among the wheels asked about) or another
-	 *  body's (Slot < 0: -1 - its body id). */
-	struct FStepLoad
-	{
-		int32  Slot = 0;
-		double Force = 0.0;						// the step's contacts on it together (N)
-		double Weighted[3] = { 0.0, 0.0, 0.0 }; // their points (MuJoCo world, m) weighted by their force
-		double Friction = 0.0;					// their sliding friction coefficients, weighted likewise
-		double Normal[3] = { 0.0, 0.0, 0.0 };	// their normals (MuJoCo world, out of what it bears on), weighted likewise
-		int32  Contacts = 0;
-	};
-
-	struct FStep
-	{
-		double								   Dt = 0.0;
-		double								   Com[3] = { 0.0, 0.0, 0.0 };
-		TArray<FStepLoad, TInlineAllocator<8>> Loads;
-	};
-
-	/** A robot as one compiled model numbers it. */
-	struct FRobotIds
-	{
-		const mjModel* Model = nullptr;
-		int32		   Root = INDEX_NONE;
-		TArray<int32>  WheelBody;
-	};
-
-	/** One step's contacts on the robot, gathered per wheel and per other body, and its centre of mass. Under the
-	 *  engine's lock. */
 	void GatherStep(const FRobotIds& Ids, const mjModel* M, const mjData* D, FStep& Out)
 	{
 		Out.Loads.Reset();
@@ -117,47 +88,53 @@ namespace
 		}
 	}
 
-	/** The last KeepSeconds of a robot's steps: recorded on the physics thread after every step, in the engine's
-	 *  lock, and read under the same lock. */
-	struct FRecorder
+	void FRecorder::Record(const mjModel* M, const mjData* D)
 	{
-		FRobotIds	  Ids;
-		TArray<FStep> Ring;
-		int32		  Next = 0;
-		int32		  Num = 0;
-		double		  LastTime = -1.0;
-		bool		  bStale = false;
-
-		void Record(const mjModel* M, const mjData* D)
+		if (bStale || M != Ids.Model)
 		{
-			if (bStale || M != Ids.Model)
-			{
-				bStale = true; // recompiled: its bodies are numbered anew
-				return;
-			}
-			if (LastTime >= 0.0 && D->time <= LastTime)
-			{
-				if (D->time < LastTime)
-				{
-					Num = 0; // reset: start over
-					LastTime = D->time;
-				}
-				return; // paused: the callbacks run without a step
-			}
-			const double Dt = LastTime >= 0.0 ? D->time - LastTime : M->opt.timestep;
-			LastTime = D->time;
-			if (Ring.Num() == 0)
-			{
-				Ring.SetNum(FMath::Clamp(FMath::CeilToInt32(KeepSeconds / FMath::Max(M->opt.timestep, 1e-5)) + 1, 16, 20000));
-			}
-			FStep& S = Ring[Next];
-			GatherStep(Ids, M, D, S);
-			S.Dt = Dt;
-			Next = (Next + 1) % Ring.Num();
-			Num = FMath::Min(Num + 1, Ring.Num());
+			bStale = true; // recompiled: its bodies are numbered anew
+			return;
 		}
-	};
+		if (bLook && AskedAt >= 0.0 && D->time - AskedAt > LookIdleSeconds)
+		{
+			// A looker's, not read for a while: it records nothing until it is read again (and then starts afresh).
+			if (!bIdle)
+			{
+				bIdle = true;
+				UE_LOG(LogRammsMjGroundSupport, Verbose, TEXT("a looker's ground-support recorder (%d wheels) stopped: not read for %.1f s"), Ids.WheelBody.Num(),
+					LookIdleSeconds);
+			}
+			Num = 0;
+			Next = 0;
+			LastTime = -1.0;
+			return;
+		}
+		if (LastTime >= 0.0 && D->time <= LastTime)
+		{
+			if (D->time < LastTime)
+			{
+				Num = 0; // reset: start over
+				LastTime = D->time;
+			}
+			return; // paused: the callbacks run without a step
+		}
+		const double Dt = LastTime >= 0.0 ? D->time - LastTime : M->opt.timestep;
+		LastTime = D->time;
+		if (Ring.Num() == 0)
+		{
+			Ring.SetNum(FMath::Clamp(FMath::CeilToInt32(KeepSeconds / FMath::Max(M->opt.timestep, 1e-5)) + 1, 16, 20000));
+		}
+		FStep& S = Ring[Next];
+		GatherStep(Ids, M, D, S);
+		S.Dt = Dt;
+		Next = (Next + 1) % Ring.Num();
+		Num = FMath::Min(Num + 1, Ring.Num());
+		++Gathered;
+	}
+} // namespace RammsMjGroundSupport
 
+namespace
+{
 	/** A body's load over a window, as it is summed. */
 	struct FMean
 	{
@@ -168,7 +145,7 @@ namespace
 		double Normal[3] = { 0.0, 0.0, 0.0 };
 		int32  Contacts = 0;
 
-		void Add(const FStepLoad& L, double Dt)
+		void Add(const RammsMjGroundSupport::FStepLoad& L, double Dt)
 		{
 			Impulse += L.Force * Dt;
 			Friction += L.Friction * Dt;
@@ -203,20 +180,20 @@ namespace
 	}
 
 	/** Steps (newest first) averaged into Out, over Span seconds of them. */
-	void Emit(const FRobotIds& Ids, const mjModel* M, TConstArrayView<const FStep*> Steps, FRammsMjGroundSupport& Out)
+	void Emit(const RammsMjGroundSupport::FRobotIds& Ids, const mjModel* M, TConstArrayView<const RammsMjGroundSupport::FStep*> Steps, FRammsMjGroundSupport& Out)
 	{
 		TArray<FMean>	   Wheels;
 		TMap<int32, FMean> Others;
 		Wheels.SetNum(Ids.WheelBody.Num());
 		double Com[3] = { 0.0, 0.0, 0.0 };
 		double Span = 0.0;
-		for (const FStep* S : Steps)
+		for (const RammsMjGroundSupport::FStep* S : Steps)
 		{
 			for (int32 k = 0; k < 3; ++k)
 			{
 				Com[k] += S->Com[k] * S->Dt;
 			}
-			for (const FStepLoad& L : S->Loads)
+			for (const RammsMjGroundSupport::FStepLoad& L : S->Loads)
 			{
 				(L.Slot >= 0 ? Wheels[L.Slot] : Others.FindOrAdd(-1 - L.Slot)).Add(L, S->Dt);
 			}
@@ -244,109 +221,144 @@ namespace
 		Out.bValid = true;
 	}
 
-	/** The recorders started, one per robot and wheel set (game thread only). */
-	struct FRecorderEntry
+	/** The recorders started: the consumers', one per robot and wheel set, and the lookers' (game thread only). */
+	TArray<RammsMjGroundSupport::FRecorderEntry> GRecorders;
+
+	/** A read of the ground support: a consumer's (shares its recorder) or a looker's (never changes a consumer's). */
+	FRammsMjGroundSupport ReadGroundSupport(const URammsRobotBaseComponent* Base, const TArray<FName>& WheelMotors, float WindowSeconds, bool bLook)
 	{
-		TWeakObjectPtr<UMjPhysicsEngine>		   Engine;
-		TWeakObjectPtr<AMjArticulation>			   Articulation;
-		TArray<FName>							   Wheels;
-		TSharedPtr<FRecorder, ESPMode::ThreadSafe> Recorder;
-	};
-	TArray<FRecorderEntry> GRecorders;
+		check(IsInGameThread());
+		FRammsMjGroundSupport Out;
+		AMjArticulation*	  Art = Base ? FRammsMujocoActuationBackend::FindArticulation(*Base) : nullptr;
+		UMjPhysicsEngine*	  Engine = Art ? AAMjManager::ResolveEngine(Art) : nullptr;
+		const mjModel*		  M = Engine && Engine->IsInitialized() ? Engine->GetModel() : nullptr;
+		if (!M)
+		{
+			return Out;
+		}
+
+		TSharedPtr<RammsMjGroundSupport::FRecorder, ESPMode::ThreadSafe> Recorder = RammsMjGroundSupport::FindRecorder(GRecorders, Engine, Art, WheelMotors, M, bLook);
+		if (!Recorder)
+		{
+			// The robot is the tree under the world its bodies hang from (MuJoCo's body_rootid: the ancestor that is a
+			// direct child of the world): the articulation's free-jointed base and all it carries.
+			RammsMjGroundSupport::FRobotIds Ids;
+			Ids.Model = M;
+			for (const UMjBody* Body : Art->GetBodies())
+			{
+				const TOptional<int32>& Id = Body ? Body->GetBoundId() : TOptional<int32>();
+				if (Id.IsSet() && Id.GetValue() > 0 && Id.GetValue() < M->nbody)
+				{
+					Ids.Root = M->body_rootid[Id.GetValue()];
+					break;
+				}
+			}
+			if (Ids.Root == INDEX_NONE)
+			{
+				return Out; // not compiled yet
+			}
+			// Each wheel motor's body: the body of the joint its actuator drives.
+			for (const FName Motor : WheelMotors)
+			{
+				int32					Body = INDEX_NONE;
+				const UMjNodeComponent* Actuator = Art->GetActuator(Motor.ToString());
+				const TOptional<int32>& Id = Actuator ? Actuator->GetBoundId() : TOptional<int32>();
+				if (Id.IsSet() && Id.GetValue() >= 0 && Id.GetValue() < M->nu && M->actuator_trntype[Id.GetValue()] == mjTRN_JOINT)
+				{
+					const int32 Joint = M->actuator_trnid[2 * Id.GetValue()];
+					Body = Joint >= 0 && Joint < M->njnt ? M->jnt_bodyid[Joint] : INDEX_NONE;
+				}
+				Ids.WheelBody.Add(Body);
+			}
+			Recorder = MakeShared<RammsMjGroundSupport::FRecorder, ESPMode::ThreadSafe>();
+			Recorder->Ids = MoveTemp(Ids);
+			Recorder->bLook = bLook;
+			UE_LOG(LogRammsMjGroundSupport, Verbose, TEXT("%s: a %s ground-support recorder started (%d wheels)"), *GetNameSafe(Art), bLook ? TEXT("looker's") : TEXT("consumers'"),
+				WheelMotors.Num());
+			Engine->RegisterPostStepCallback([Recorder](mjModel* Model, mjData* Data) { Recorder->Record(Model, Data); });
+			RammsMjGroundSupport::FRecorderEntry& Entry = GRecorders.AddDefaulted_GetRef();
+			Entry.Engine = Engine;
+			Entry.Articulation = Art;
+			Entry.Wheels = WheelMotors;
+			Entry.bLook = bLook;
+			Entry.Recorder = Recorder;
+		}
+
+		// mjData and the ring are the physics thread's: read them between steps, in the lock it records under.
+		FScopeLock	  Lock(&Engine->CallbackMutex);
+		const mjData* D = Engine->GetData();
+		if (!D || Engine->GetModel() != M)
+		{
+			return Out;
+		}
+		Recorder->Read(M, D, WindowSeconds, Out);
+		return Out;
+	}
 } // namespace
+
+namespace RammsMjGroundSupport
+{
+	void FRecorder::Read(const mjModel* M, const mjData* D, float WindowSeconds, FRammsMjGroundSupport& Out)
+	{
+		if (bIdle)
+		{
+			bIdle = false;
+			UE_LOG(LogRammsMjGroundSupport, Verbose, TEXT("a looker's ground-support recorder (%d wheels) started again"), Ids.WheelBody.Num());
+		}
+		Out = FRammsMjGroundSupport();
+		AskedAt = D->time;
+		Out.Time = D->time;
+		Out.MassKg = static_cast<float>(M->body_subtreemass[Ids.Root]);
+		TArray<const FStep*, TInlineAllocator<64>> Steps;
+		double									   Span = 0.0;
+		for (int32 i = 0; i < Num && Span < WindowSeconds; ++i)
+		{
+			const FStep& S = Ring[(Next - 1 - i + Ring.Num()) % Ring.Num()];
+			Steps.Add(&S);
+			Span += S.Dt;
+		}
+		if (Steps.Num() > 0)
+		{
+			Out.WindowSeconds = static_cast<float>(Span);
+			Emit(Ids, M, Steps, Out);
+		}
+		else
+		{
+			// Nothing recorded yet (the first read): the latest step alone.
+			FStep Now;
+			GatherStep(Ids, M, D, Now);
+			Now.Dt = 1.0;
+			const FStep* One[] = { &Now };
+			Emit(Ids, M, One, Out);
+		}
+	}
+
+	TSharedPtr<FRecorder, ESPMode::ThreadSafe> FindRecorder(TArray<FRecorderEntry>& Entries, const UObject* Engine, const UObject* Articulation,
+		const TArray<FName>& Wheels, const mjModel* M, bool bLook)
+	{
+		Entries.RemoveAll([](const FRecorderEntry& E) { return !E.Engine.IsValid() || !E.Articulation.IsValid() || !E.Recorder; });
+		const auto Same = [&](const FRecorderEntry& E) { return E.Engine.Get() == Engine && E.Articulation.Get() == Articulation && E.Wheels == Wheels; };
+		// Recompiled: its bodies are numbered anew, so a recorder for the new model is started.
+		Entries.RemoveAll([&](const FRecorderEntry& E) { return Same(E) && E.Recorder->Ids.Model != M; });
+		// The consumers' own, which a looker reads too (reading changes nothing in it) ...
+		if (const FRecorderEntry* Shared = Entries.FindByPredicate([&](const FRecorderEntry& E) { return Same(E) && !E.bLook; }))
+		{
+			return Shared->Recorder;
+		}
+		// ... and a looker's, which no consumer is ever handed.
+		const FRecorderEntry* Own = bLook ? Entries.FindByPredicate([&](const FRecorderEntry& E) { return Same(E) && E.bLook; }) : nullptr;
+		return Own ? Own->Recorder : nullptr;
+	}
+} // namespace RammsMjGroundSupport
 
 FRammsMjGroundSupport URammsMjGroundSupportLibrary::GetGroundSupport(const URammsRobotBaseComponent* Base, const TArray<FName>& WheelMotors,
 	float WindowSeconds)
 {
-	check(IsInGameThread());
-	FRammsMjGroundSupport Out;
-	AMjArticulation*	  Art = Base ? FRammsMujocoActuationBackend::FindArticulation(*Base) : nullptr;
-	UMjPhysicsEngine*	  Engine = Art ? AAMjManager::ResolveEngine(Art) : nullptr;
-	const mjModel*		  M = Engine && Engine->IsInitialized() ? Engine->GetModel() : nullptr;
-	if (!M)
-	{
-		return Out;
-	}
+	return ReadGroundSupport(Base, WheelMotors, WindowSeconds, /*bLook=*/false);
+}
 
-	GRecorders.RemoveAll([](const FRecorderEntry& E) { return !E.Engine.IsValid() || !E.Articulation.IsValid(); });
-	FRecorderEntry*							   Entry = GRecorders.FindByPredicate([&](const FRecorderEntry& E) {
-		   return E.Engine.Get() == Engine && E.Articulation.Get() == Art && E.Wheels == WheelMotors;
-	   });
-	TSharedPtr<FRecorder, ESPMode::ThreadSafe> Recorder = Entry ? Entry->Recorder : nullptr;
-	if (Recorder && Recorder->Ids.Model != M)
-	{
-		GRecorders.RemoveAll([&](const FRecorderEntry& E) { return E.Recorder == Recorder; });
-		Recorder.Reset(); // recompiled: start a recorder for the new model
-	}
-
-	if (!Recorder)
-	{
-		// The robot is the tree under the world its bodies hang from (MuJoCo's body_rootid: the ancestor that is a
-		// direct child of the world): the articulation's free-jointed base and all it carries.
-		FRobotIds Ids;
-		Ids.Model = M;
-		for (const UMjBody* Body : Art->GetBodies())
-		{
-			const TOptional<int32>& Id = Body ? Body->GetBoundId() : TOptional<int32>();
-			if (Id.IsSet() && Id.GetValue() > 0 && Id.GetValue() < M->nbody)
-			{
-				Ids.Root = M->body_rootid[Id.GetValue()];
-				break;
-			}
-		}
-		if (Ids.Root == INDEX_NONE)
-		{
-			return Out; // not compiled yet
-		}
-		// Each wheel motor's body: the body of the joint its actuator drives.
-		for (const FName Motor : WheelMotors)
-		{
-			int32					Body = INDEX_NONE;
-			const UMjNodeComponent* Actuator = Art->GetActuator(Motor.ToString());
-			const TOptional<int32>& Id = Actuator ? Actuator->GetBoundId() : TOptional<int32>();
-			if (Id.IsSet() && Id.GetValue() >= 0 && Id.GetValue() < M->nu && M->actuator_trntype[Id.GetValue()] == mjTRN_JOINT)
-			{
-				const int32 Joint = M->actuator_trnid[2 * Id.GetValue()];
-				Body = Joint >= 0 && Joint < M->njnt ? M->jnt_bodyid[Joint] : INDEX_NONE;
-			}
-			Ids.WheelBody.Add(Body);
-		}
-		Recorder = MakeShared<FRecorder, ESPMode::ThreadSafe>();
-		Recorder->Ids = MoveTemp(Ids);
-		Engine->RegisterPostStepCallback([Recorder](mjModel* Model, mjData* Data) { Recorder->Record(Model, Data); });
-		GRecorders.Add({ Engine, Art, WheelMotors, Recorder });
-	}
-
-	// mjData and the ring are the physics thread's: read them between steps, in the lock it records under.
-	FScopeLock	  Lock(&Engine->CallbackMutex);
-	const mjData* D = Engine->GetData();
-	if (!D || Engine->GetModel() != M)
-	{
-		return Out;
-	}
-	Out.Time = D->time;
-	Out.MassKg = static_cast<float>(M->body_subtreemass[Recorder->Ids.Root]);
-	TArray<const FStep*, TInlineAllocator<64>> Steps;
-	double									   Span = 0.0;
-	for (int32 i = 0; i < Recorder->Num && Span < WindowSeconds; ++i)
-	{
-		const FStep& S = Recorder->Ring[(Recorder->Next - 1 - i + Recorder->Ring.Num()) % Recorder->Ring.Num()];
-		Steps.Add(&S);
-		Span += S.Dt;
-	}
-	if (Steps.Num() > 0)
-	{
-		Out.WindowSeconds = static_cast<float>(Span);
-		Emit(Recorder->Ids, M, Steps, Out);
-	}
-	else
-	{
-		// Nothing recorded yet (the first read): the latest step alone.
-		FStep Now;
-		GatherStep(Recorder->Ids, M, D, Now);
-		Now.Dt = 1.0;
-		const FStep* One[] = { &Now };
-		Emit(Recorder->Ids, M, One, Out);
-	}
-	return Out;
+FRammsMjGroundSupport URammsMjGroundSupportLibrary::PeekGroundSupport(const URammsRobotBaseComponent* Base, const TArray<FName>& WheelMotors,
+	float WindowSeconds)
+{
+	return ReadGroundSupport(Base, WheelMotors, WindowSeconds, /*bLook=*/true);
 }
