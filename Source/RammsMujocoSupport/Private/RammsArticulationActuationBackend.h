@@ -109,6 +109,10 @@ public:
 	{
 		return Active().GetGroundSupport(WheelMotors, WindowSeconds, Out);
 	}
+	virtual bool PeekGroundSupport(TConstArrayView<FName> WheelMotors, float WindowSeconds, FRammsGroundSupport& Out) const override
+	{
+		return Active().PeekGroundSupport(WheelMotors, WindowSeconds, Out);
+	}
 
 private:
 	IRammsActuationBackend& Active() const;
