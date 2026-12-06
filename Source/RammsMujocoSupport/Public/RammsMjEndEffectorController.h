@@ -17,9 +17,15 @@ class UMjNodeComponent;
  * value. Set the target from Blueprint / teleop with SetTargetPosition / MoveTargetBy; the target
  * auto-initializes to the current EE pose on the first step so it doesn't snap.
  *
- * All target poses are in MuJoCo world coordinates (metres). Add this component to the imported
- * AMjArticulation Blueprint. On an arm composed onto a mobile base in one articulation it drives only
- * the joints between the base and the end effector; the base's actuators keep their own commands.
+ * Targets use MuJoCo's convention, not Unreal's: metres, right-handed, x forward, y LEFT (Unreal's -Y), z up.
+ * With bTrackBaseFrame (the default) they are relative to the arm's base frame -- the body the arm's root
+ * (ArmRootBodyName) is mounted on, or for an arm alone that root itself -- and otherwise to the MuJoCo world.
+ * The point that follows the target is the EndEffectorSiteName site (the 2F-85's pinch point, about 21 cm
+ * beyond bracelet_link), not the wrist. The plugin README gives the conversion from an Unreal world location.
+ *
+ * Add this component to the imported AMjArticulation Blueprint. On an arm composed onto a mobile base in one
+ * articulation it drives only the joints between the base and the end effector; the base's actuators keep
+ * their own commands.
  */
 UCLASS(ClassGroup = (Ramms), meta = (BlueprintSpawnableComponent))
 class RAMMSMUJOCOSUPPORT_API URammsMjEndEffectorController : public UMjArticulationController, public IRammsStopParticipant
@@ -78,7 +84,7 @@ public:
 	 *  mounted on -- the RAMMP seat, which moves on Gen2's chassis -- or, for an arm alone, its mocap
 	 *  base_link) instead of a fixed MuJoCo world pose. Lets the arm ride a moving base (e.g. the RAMMP
 	 *  chair) without the IK fighting to hold a world point. When true, target poses are expressed in the
-	 *  base frame. */
+	 *  base frame (metres, MuJoCo axes: y is Unreal's -Y). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "EE IK")
 	bool bTrackBaseFrame = true;
 
@@ -103,13 +109,19 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "EE IK|Tracking Base", meta = (ClampMin = "0.02", ClampMax = "1.0"))
 	float BaseSmoothingAlpha = 0.25f;
 
-	// --- Target API (metres; thread-safe). Frame is the arm base when bTrackBaseFrame, else MuJoCo world. ---
+	// --- Target API (thread-safe). The frame: see the class comment. ---
 
-	/** Set the EE target position (keeps current target orientation). */
+	/** Set where the end-effector site should be: metres, in the target frame (the arm's base frame with
+	 *  bTrackBaseFrame, else the MuJoCo world), MuJoCo axes (y is Unreal's -Y). Keeps the target orientation, so
+	 *  call it once IsTargetInitialized: before the target is first seeded the orientation kept is not the arm's. */
 	UFUNCTION(BlueprintCallable, Category = "EE IK")
 	void SetTargetPosition(FVector PosMeters);
 
-	/** Nudge the target by a position delta (and optional rotation about world axes, degrees). */
+	/** Move the target by a delta: metres, along the target frame's MuJoCo axes (y is Unreal's -Y), or with
+	 *  bLocalFrame along the target's own axes (the gripper's). DeltaRotDeg turns it about the same axes,
+	 *  right-handed: Roll about x, Pitch about y, Yaw about z, applied as yaw * pitch * roll. Ignored until
+	 *  IsTargetInitialized (one physics step after a re-sync, a reset or the end of a stow, which also drops the
+	 *  moves made while stowing); the first move after a stop only re-seeds the target from where the arm stands. */
 	UFUNCTION(BlueprintCallable, Category = "EE IK")
 	void MoveTargetBy(FVector DeltaMeters, FRotator DeltaRotDeg, bool bLocalFrame);
 
@@ -129,7 +141,9 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "EE IK")
 	void CloseGripper() { SetGrip(1.0f); }
 
-	/** Re-sync the target to the current EE pose on the next physics step (e.g. after teleporting). */
+	/** Re-sync the target to the end-effector site's measured pose on the next physics step (e.g. after
+	 *  teleporting). The arm holds below its target under gravity (no gravity compensation yet), so taking the
+	 *  measured pose lowers it by that sag: 1-2 cm on a Gen3 near full reach. */
 	UFUNCTION(BlueprintCallable, Category = "EE IK")
 	void ResyncTargetToCurrentPose();
 

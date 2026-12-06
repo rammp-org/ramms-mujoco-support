@@ -213,3 +213,79 @@ leans sideways (measured before the fix: 0.28 of the sphere's, 0.19 of the wheel
 flush neighbours are exported as one geom (RammsWorldGen merges flush GroundPrisms parts and flush boxes): across
 flush pavers the test requires no lean over 0.01, and at a 6 mm lip it requires the step to remain (sphere at
 least 0.4, wheel 0.25, roller pad 0.9).
+
+## The arm's target: frames, units and conversions
+
+`URammsMjEndEffectorController` (`RammsMjEndEffectorController` in Python) runs the arm's IK on the physics
+thread and takes its target in MuJoCo's convention. The rest of the Python surface (`MjBody.get_world_position`
+and `get_world_rotation`, actor locations) is in Unreal's.
+
+| | Unreal | The controller's target |
+|---|---|---|
+| Units | centimetres | metres |
+| Axes | left-handed: X forward, Y right, Z up | right-handed: x forward, y **left** (Unreal's −Y), z up |
+| Frame | the world | the arm's base frame with `bTrackBaseFrame` (the default), else the MuJoCo world |
+| Point | | the `EndEffectorSiteName` site: on the Gen3 + 2F-85, `pinch`, between the fingertips, about 21 cm beyond `bracelet_link` |
+| Rotation | `FQuat(X, Y, Z, W)` | MuJoCo `[w, x, y, z]` = `[W, −X, Y, −Z]` |
+
+**The base frame** is the body the arm's root (`ArmRootBodyName`, `base_link`) is mounted on: the seat on the
+RAMMP robots, so the target rides the seat as it moves. For an arm on its own (`gen3_2f85_fixed`) it is
+`base_link` itself. The target is stored relative to that body and resolved against its pose every physics step.
+
+**The calls** (Python names):
+- `set_target_position(p)`: where the site should be, metres in the base frame. It keeps the target's
+  orientation, so call it once `is_target_initialized()` is true.
+- `move_target_by(delta, rotator, local)`: adds `delta`, metres along the base frame's MuJoCo axes (with `local`,
+  along the target's own axes, the gripper's), and turns the target by `rotator` about the same axes,
+  right-handed: `roll` about x, `pitch` about y, `yaw` about z, applied as yaw · pitch · roll. A move is dropped
+  while the target is unseeded: for one physics step after `resync_target_to_current_pose()`, a reset or the end
+  of a stow. The first move after an emergency stop or a power loss only re-seeds the target where the arm stands.
+- `resync_target_to_current_pose()`: the target from the site's measured pose, on the next physics step.
+
+So on an unrotated base `move_target_by(unreal.Vector(0, 0.10, 0), unreal.Rotator(), False)` moves the gripper
+10 cm toward Unreal's **−Y**, and an Unreal location divided by 100 given to `set_target_position` is wrong twice
+over: its origin is the world's, not the base's, and its Y is mirrored.
+
+**Unreal world location to target, and back.** Take the base frame's pose from its `MjBody` (it reads MuJoCo's
+own pose, in Unreal's convention), put the point in that frame, then mirror Y and change units:
+
+```python
+import unreal
+
+def target_frame_body(arm, ctrl):
+    """The body the controller's target is relative to: what the arm's root is mounted on, else the root."""
+    root = next(arm.get_body(n) for n in arm.get_body_names() if n.endswith(ctrl.arm_root_body_name))
+    parent = root.get_attach_parent()
+    # URLab gives the world body a component too (MuJoCo body 0): an arm mounted there is an arm alone.
+    mounted = isinstance(parent, unreal.MjBody) and parent != arm.get_body_by_mj_id(0)
+    return parent if mounted else root
+
+def world_to_target(base, location_cm):
+    """Unreal world location (cm) -> the controller's target (m, base frame, MuJoCo axes)."""
+    p = base.get_world_rotation().unrotate_vector(location_cm - base.get_world_position())
+    return unreal.Vector(p.x / 100.0, -p.y / 100.0, p.z / 100.0)
+
+def target_to_world(base, target_m):
+    """The controller's target (m) -> Unreal world location (cm)."""
+    p = unreal.Vector(target_m.x * 100.0, -target_m.y * 100.0, target_m.z * 100.0)
+    return base.get_world_position() + base.get_world_rotation().rotate_vector(p)
+
+ctrl = arm.get_component_by_class(unreal.RammsMjEndEffectorController)
+base = target_frame_body(arm, ctrl)
+if ctrl.is_target_initialized():
+    ctrl.set_target_position(world_to_target(base, unreal.Vector(-20.0, 70.0, 110.0)))
+```
+
+Checked on `Map_GraspTestURL` (the arm alone) and on RAMMP Gen1 turned 35° (the arm on its seat): Unreal world
+goals 10 cm away were reached within 0.4 cm across, with the gravity sag below on top (next paragraph).
+
+A delta converts the same way without the translation: `unrotate_vector` it, mirror Y, divide by 100. A target
+converted once rides the base from then on, like any target; to hold a point fixed in the world while the robot
+moves, convert it again every tick.
+
+**Why the arm sits below its target.** The IK is proportional on the measured pose (`ctrl = qpos + StepGain · Δq`)
+and the arm's position servos get no gravity compensation, so at rest each servo holds its link up only by
+standing off its command, by τ_gravity / kp. The site settles 1-2 cm below its target near full reach, and more at
+a lower `StepGain` (about 12 cm at 0.05 on `Map_GraspTestURL`). `resync_target_to_current_pose()` takes that
+sagged pose as the new target, so each re-sync lowers the arm by the sag again. Gravity compensation is the
+planned fix (`doc/mujoco_sim_roadmap.md` in ramms-sim, "Arm: gravity compensation").
