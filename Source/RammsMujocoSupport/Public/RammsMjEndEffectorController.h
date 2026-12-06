@@ -113,7 +113,10 @@ public:
 
 	/** Set where the end-effector site should be: metres, in the target frame (the arm's base frame with
 	 *  bTrackBaseFrame, else the MuJoCo world), MuJoCo axes (y is Unreal's -Y). Keeps the target orientation, so
-	 *  call it once IsTargetInitialized: before the target is first seeded the orientation kept is not the arm's. */
+	 *  call it once IsTargetInitialized: before the target is first seeded the orientation kept is not the arm's.
+	 *  After a stop clears, call it without waiting: the target stays unseeded until the arm is asked to move, and
+	 *  this call is the ask. It queues the position, and the next physics step takes the orientation from the pose
+	 *  the arm stands in. Ignored while IsStopHeld. */
 	UFUNCTION(BlueprintCallable, Category = "EE IK")
 	void SetTargetPosition(FVector PosMeters);
 
@@ -147,6 +150,10 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "EE IK")
 	void ResyncTargetToCurrentPose();
 
+	/** The target is seeded and the arm follows it. False until the next physics step seeds it: at the start, and
+	 *  after a re-sync, a reset or the end of a stow. Also false from when a stop clears until the arm is next asked
+	 *  to move (SetTargetPosition, MoveTargetBy or ResyncTargetToCurrentPose), so do not wait on it then; a reset
+	 *  during the stop is the exception, re-seeded on the next step as ever. */
 	UFUNCTION(BlueprintPure, Category = "EE IK")
 	bool IsTargetInitialized() const;
 

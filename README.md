@@ -224,7 +224,7 @@ and `get_world_rotation`, actor locations) is in Unreal's.
 |---|---|---|
 | Units | centimetres | metres |
 | Axes | left-handed: X forward, Y right, Z up | right-handed: x forward, y **left** (Unreal's −Y), z up |
-| Frame | the world | the arm's base frame with `bTrackBaseFrame` (the default), else the MuJoCo world |
+| Frame | the world | the arm's base frame with `bTrackBaseFrame` (the default), else the MuJoCo world (Unreal's world in metres, Y mirrored) |
 | Point | | the `EndEffectorSiteName` site: on the Gen3 + 2F-85, `pinch`, between the fingertips, about 21 cm beyond `bracelet_link` |
 | Rotation | `FQuat(X, Y, Z, W)` | MuJoCo `[w, x, y, z]` = `[W, −X, Y, −Z]` |
 
@@ -233,9 +233,12 @@ RAMMP robots, so the target rides the seat as it moves. For an arm on its own (`
 `base_link` itself. The target is stored relative to that body and resolved against its pose every physics step.
 
 **The calls** (Python names):
-- `set_target_position(p)`: where the site should be, metres in the base frame. It keeps the target's
-  orientation, so call it once `is_target_initialized()` is true.
-- `move_target_by(delta, rotator, local)`: adds `delta`, metres along the base frame's MuJoCo axes (with `local`,
+- `set_target_position(p)`: where the site should be, metres in the target frame (the table's Frame row). It
+  keeps the target's orientation, so call it once `is_target_initialized()` is true. After an emergency stop or a
+  power loss clears, call it without waiting: `is_target_initialized()` stays false until the arm is asked to
+  move, and this call is the ask. It queues the position, and the next physics step takes the orientation from
+  the pose the arm stands in. Ignored while `is_stop_held()`.
+- `move_target_by(delta, rotator, local)`: adds `delta`, metres along the target frame's MuJoCo axes (with `local`,
   along the target's own axes, the gripper's), and turns the target by `rotator` about the same axes,
   right-handed: `roll` about x, `pitch` about y, `yaw` about z, applied as yaw · pitch · roll. A move is dropped
   while the target is unseeded: for one physics step after `resync_target_to_current_pose()`, a reset or the end
@@ -244,16 +247,22 @@ RAMMP robots, so the target rides the seat as it moves. For an arm on its own (`
 
 So on an unrotated base `move_target_by(unreal.Vector(0, 0.10, 0), unreal.Rotator(), False)` moves the gripper
 10 cm toward Unreal's **−Y**, and an Unreal location divided by 100 given to `set_target_position` is wrong twice
-over: its origin is the world's, not the base's, and its Y is mirrored.
+over: its origin is the world's, not the base's, and its Y is mirrored. (With `track_base_frame` off only its Y is
+wrong.)
 
 **Unreal world location to target, and back.** Take the base frame's pose from its `MjBody` (it reads MuJoCo's
-own pose, in Unreal's convention), put the point in that frame, then mirror Y and change units:
+own pose, in Unreal's convention), put the point in that frame, then mirror Y and change units. With
+`track_base_frame` off the target frame is the MuJoCo world, which URLab lays on Unreal's world: there is no base
+pose to take out, and `target_frame_body` returns `None` for it.
 
 ```python
 import unreal
 
 def target_frame_body(arm, ctrl):
-    """The body the controller's target is relative to: what the arm's root is mounted on, else the root."""
+    """The body the controller's target is relative to: what the arm's root is mounted on, else the root.
+    None when the target is in the MuJoCo world (track_base_frame off)."""
+    if not ctrl.track_base_frame:
+        return None
     root = next(arm.get_body(n) for n in arm.get_body_names() if n.endswith(ctrl.arm_root_body_name))
     parent = root.get_attach_parent()
     # URLab gives the world body a component too (MuJoCo body 0): an arm mounted there is an arm alone.
@@ -261,27 +270,34 @@ def target_frame_body(arm, ctrl):
     return parent if mounted else root
 
 def world_to_target(base, location_cm):
-    """Unreal world location (cm) -> the controller's target (m, base frame, MuJoCo axes)."""
-    p = base.get_world_rotation().unrotate_vector(location_cm - base.get_world_position())
+    """Unreal world location (cm) -> the controller's target (m, MuJoCo axes; base frame, or world for None)."""
+    p = location_cm
+    if base is not None:
+        p = base.get_world_rotation().unrotate_vector(location_cm - base.get_world_position())
     return unreal.Vector(p.x / 100.0, -p.y / 100.0, p.z / 100.0)
 
 def target_to_world(base, target_m):
     """The controller's target (m) -> Unreal world location (cm)."""
     p = unreal.Vector(target_m.x * 100.0, -target_m.y * 100.0, target_m.z * 100.0)
+    if base is None:
+        return p
     return base.get_world_position() + base.get_world_rotation().rotate_vector(p)
 
 ctrl = arm.get_component_by_class(unreal.RammsMjEndEffectorController)
 base = target_frame_body(arm, ctrl)
+goal = world_to_target(base, unreal.Vector(-20.0, 70.0, 110.0))
+# Wait for the seed, except after a stop clears: then the target stays unseeded until this call asks the arm to move.
 if ctrl.is_target_initialized():
-    ctrl.set_target_position(world_to_target(base, unreal.Vector(-20.0, 70.0, 110.0)))
+    ctrl.set_target_position(goal)
 ```
 
 Checked on `Map_GraspTestURL` (the arm alone) and on RAMMP Gen1 turned 35° (the arm on its seat): Unreal world
-goals 10 cm away were reached within 0.4 cm across, with the gravity sag below on top (next paragraph).
+goals 10 cm away were reached within 0.4 cm across, with the gravity sag below on top (next paragraph). With
+`track_base_frame` off, on `Map_GraspTestURL` (the arm's actor at (−85, 70, 70) cm), within 0.13 cm across.
 
-A delta converts the same way without the translation: `unrotate_vector` it, mirror Y, divide by 100. A target
-converted once rides the base from then on, like any target; to hold a point fixed in the world while the robot
-moves, convert it again every tick.
+A delta converts the same way without the translation: `unrotate_vector` it by the base's rotation (not with
+`track_base_frame` off), mirror Y, divide by 100. A target converted once rides the base from then on, like any
+target; to hold a point fixed in the world while the robot moves, convert it again every tick.
 
 **Why the arm sits below its target.** The IK is proportional on the measured pose (`ctrl = qpos + StepGain · Δq`)
 and the arm's position servos get no gravity compensation, so at rest each servo holds its link up only by
