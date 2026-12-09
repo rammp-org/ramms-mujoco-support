@@ -40,13 +40,13 @@ class UMjPhysicsEngine;
  * switches that articulation's ControlSource to the UI slot (taking it away
  * from the ZMQ bridge), which must not happen to an unrelated robot.
  *
- * Known conflict: URLab's AMjArticulation::ApplyControls hands the whole step
- * to an enabled, bound UMjArticulationController and returns, so while such a
- * controller is active the staged slots of every other actuator on that
- * articulation are never copied into d->ctrl — commands routed through this
- * backend are silently dropped. Initialize warns when it finds one. (The clean
- * fix is in URLab: apply the staged owned-actuator controls, then let the
- * controller overwrite the ones it owns.)
+ * An articulation controller on the same articulation (an arm's IK on a
+ * composed robot) coexists with this backend: URLab's
+ * AMjArticulation::ApplyControls copies the staged slots into d->ctrl first,
+ * then lets an enabled, bound UMjArticulationController overwrite only the
+ * actuators it drives, so the base's motors keep their commands
+ * (rammp-org/UnrealRoboticsLab#8). Before that change the controller took the
+ * whole step and the staged commands were dropped.
  */
 class FRammsMujocoActuationBackend final : public IRammsActuationBackend
 {

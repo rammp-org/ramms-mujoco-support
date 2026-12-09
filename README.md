@@ -62,7 +62,7 @@ surface and input maps work unchanged:
 | `SetCommand` | `SetControl` in ctrl units (a value set before the build is kept until it). A position servo on a slide takes its target in cm, as `GetValue` reads the joint and as on MuJoCo, and the control gets metres |
 | `GetValue` / `GetVelocity` | the actuator's joint, rad or cm (cm/s) |
 | `GetMotorTransform` | the MuJoCo body that joint moves |
-| `SetVelocityDrive` | a torque motor's speed loop: the proportional term is the joint constraint's velocity drive, solved implicitly; the integral is applied by the physics-rate callback. An explicit loop at Chaos' 10 ms step is unstable at a wheel's gains once the light link it hangs from is in the loop |
+| `SetVelocityDrive` | a torque motor's speed loop. On a motor of one joint whose control pushes the joint forward (a wheel), the proportional term is the joint constraint's velocity drive, solved implicitly, and the integral, updated once a game frame, shifts the drive's target. A motor on several joints (a tendon), or one whose control pushes its joint backwards, runs the whole loop in the physics-rate callback. An explicit loop at Chaos' 10 ms step is unstable at a wheel's gains once the light link it hangs from is in the loop |
 | `SetMotorBrake` | the joint constraint holds a torque motor's joint where it stands, up to the motor's torque |
 | `SimulatesMotorJoint` | false for a torque motor, so a drive controller parks with the brake rather than its own torque hold on the wheel angle, which, closed once a game frame, rings against the implicit solve |
 | `ReleaseMotor` | a servo's drives switch off until its next command; a motor goes to zero |
