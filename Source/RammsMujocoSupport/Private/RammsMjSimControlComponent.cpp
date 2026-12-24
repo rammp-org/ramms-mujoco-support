@@ -224,7 +224,11 @@ bool URammsMjSimControlComponent::ApplyInitialKeyframe()
 		// And the key's controls staged for its actuators: until the drive
 		// mode's first commands (next tick) the servos would hold ctrl 0, the
 		// zero pose, and yank the legs and seat toward it for a few steps.
-		Art->ControlSource = static_cast<uint8>(EControlSource::UI); // the internal slot, as the actuation backend selects
+		// (Asked again: a client may have claimed the robot while the joints were being written.)
+		if (!RammsMjBridge::IsClaimed(*Art))
+		{
+			Art->ControlSource = static_cast<uint8>(EControlSource::UI); // the internal slot, as the actuation backend selects
+		}
 		int32		  Staged = 0;
 		const mjtNum* KeyCtrl = Model->key_ctrl + KeyId * Model->nu;
 		for (int32 a = 0; a < Model->nu; ++a)

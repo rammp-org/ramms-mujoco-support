@@ -928,7 +928,27 @@ void FRammsMujocoActuationBackend::StepTable(FDriveTable& Table, mjModel_* Model
 	Table.Stops.Restore(Model);
 	// While a bridge client commands the robot, what this backend writes into the model for RAMMS's controllers
 	// comes out of it, and none of their loops run. Everything set stays set, for when the client hands it back.
+	const bool bClientHad = Table.bClientCommands;
 	Table.bClientCommands = Table.bAlive && Table.Articulation && RammsMjBridge::CommandsArrive(*Table.Articulation);
+	if (Table.bClientCommands || bClientHad)
+	{
+		// The client moves the joints meanwhile. So a profile starts over where its joint is when the robot comes
+		// back (not from a start its controller gave while the client drove), a loop without what its integral
+		// held before, and a drive command goes on ageing: one nobody has given again is taken for rest.
+		for (TPair<FName, FPhysicsProfile>& Pair : Table.Profiles)
+		{
+			Pair.Value.bStarted = false;
+			Pair.Value.bStartGiven = false;
+		}
+		for (TPair<FName, FPhysicsDrive>& Pair : Table.Drives)
+		{
+			Pair.Value.Integral = 0.0;
+			if (Table.bClientCommands)
+			{
+				Pair.Value.SinceCommand += Dt; // (StepDrives counts it otherwise)
+			}
+		}
+	}
 	// Then, on a dead table too: they still put back what they raised and
 	// narrowed (and what the stiff loops made servos).
 	StepBrakes(Table, Model);
@@ -943,14 +963,6 @@ void FRammsMujocoActuationBackend::StepTable(FDriveTable& Table, mjModel_* Model
 	if (Table.bClientCommands)
 	{
 		RestoreStiffened(Table, Model, nullptr);
-		for (TPair<FName, FPhysicsDrive>& Pair : Table.Drives)
-		{
-			Pair.Value.Integral = 0.0; // what it held is not what the wheel carries when it comes back
-		}
-		for (TPair<FName, FPhysicsProfile>& Pair : Table.Profiles)
-		{
-			Pair.Value.bStarted = false; // from where the joint then is
-		}
 	}
 	else
 	{
