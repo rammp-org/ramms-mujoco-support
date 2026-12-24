@@ -2,6 +2,7 @@
 
 #include "RammsMjSimControlComponent.h"
 #include "HAL/IConsoleManager.h"
+#include "RammsMjBridgeControl.h"
 #include "Kismet/GameplayStatics.h"
 #include "MuJoCo/Core/AMjManager.h"
 #include "MuJoCo/Core/MjArticulation.h"
@@ -173,6 +174,14 @@ bool URammsMjSimControlComponent::ApplyInitialKeyframe()
 	{
 		return false;
 	}
+	if (RammsMjBridge::IsClaimed(*Art))
+	{
+		// A bridge client took the robot before it was put in its stance: its episode is under way, and its reset
+		// says where the robot starts (keyframe_name). Moved now, it would jump part way through.
+		UE_LOG(LogTemp, Log, TEXT("[SimControl] '%s': a bridge client has claimed the robot, so its initial keyframe '%s' is left to the client's reset"),
+			*GetNameSafe(GetOwner()), *InitialKeyframe);
+		return true;
+	}
 	// The pose changes where the robot's lowest point is against the ground
 	// it was spawned on: the base is lifted (or lowered) by that much, so the
 	// new pose stands where the old one did rather than in the ground --
@@ -215,7 +224,7 @@ bool URammsMjSimControlComponent::ApplyInitialKeyframe()
 		// And the key's controls staged for its actuators: until the drive
 		// mode's first commands (next tick) the servos would hold ctrl 0, the
 		// zero pose, and yank the legs and seat toward it for a few steps.
-		Art->ControlSource = 1; // the internal slot, as the actuation backend selects
+		Art->ControlSource = static_cast<uint8>(EControlSource::UI); // the internal slot, as the actuation backend selects
 		int32		  Staged = 0;
 		const mjtNum* KeyCtrl = Model->key_ctrl + KeyId * Model->nu;
 		for (int32 a = 0; a < Model->nu; ++a)
