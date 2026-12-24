@@ -365,6 +365,9 @@ private:
 		const mjModel_*				CappedIn = nullptr;
 		AMjArticulation*			Articulation = nullptr;
 		bool						bAlive = true;
+		/** A bridge client commands the robot (RammsMjBridgeControl.h), as of this step: the drives, profiles,
+		 *  brakes and torque limits are out of the model, and come back with the robot. The robot's stop stays. */
+		bool						bClientCommands = false;
 		/** mjData::time at the last callback; negative before the first. */
 		double LastTime = -1.0;
 	};

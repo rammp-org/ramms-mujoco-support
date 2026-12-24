@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "RammsMujocoActuationBackend.h"
+#include "RammsMjBridgeControl.h"
 #include "RammsMjGroundSupportLibrary.h"
 #include "RammsMjLegFollow.h"
 #include "RammsMjNoSlip.h"
@@ -80,8 +81,13 @@ bool FRammsMujocoActuationBackend::Initialize(URammsRobotBaseComponent& Base)
 	}
 
 	// UE owns the drive: select the internal (UI/Blueprint) control slot so
-	// staged values reach d->ctrl (0 = ZMQ/network, non-zero = UI).
-	Articulation->ControlSource = 1;
+	// staged values reach d->ctrl (0 = ZMQ/network, non-zero = UI). Unless a
+	// bridge client has claimed the robot already, which it can do before the
+	// robot gets here: then it stays the client's.
+	if (!RammsMjBridge::IsClaimed(*Articulation))
+	{
+		Articulation->ControlSource = static_cast<uint8>(EControlSource::UI);
+	}
 	// An articulation controller (an arm's IK on a composed robot) runs after
 	// the staged slots and overwrites only the actuators it drives, so the
 	// base's motors keep their commands under it.
@@ -920,6 +926,29 @@ void FRammsMujocoActuationBackend::StepTable(FDriveTable& Table, mjModel_* Model
 		Table.Stops.ReadLoads(Model, Data);
 	}
 	Table.Stops.Restore(Model);
+	// While a bridge client commands the robot, what this backend writes into the model for RAMMS's controllers
+	// comes out of it, and none of their loops run. Everything set stays set, for when the client hands it back.
+	const bool bClientHad = Table.bClientCommands;
+	Table.bClientCommands = Table.bAlive && Table.Articulation && RammsMjBridge::CommandsArrive(*Table.Articulation);
+	if (Table.bClientCommands || bClientHad)
+	{
+		// The client moves the joints meanwhile. So a profile starts over where its joint is when the robot comes
+		// back (not from a start its controller gave while the client drove), a loop without what its integral
+		// held before, and a drive command goes on ageing: one nobody has given again is taken for rest.
+		for (TPair<FName, FPhysicsProfile>& Pair : Table.Profiles)
+		{
+			Pair.Value.bStarted = false;
+			Pair.Value.bStartGiven = false;
+		}
+		for (TPair<FName, FPhysicsDrive>& Pair : Table.Drives)
+		{
+			Pair.Value.Integral = 0.0;
+			if (Table.bClientCommands)
+			{
+				Pair.Value.SinceCommand += Dt; // (StepDrives counts it otherwise)
+			}
+		}
+	}
 	// Then, on a dead table too: they still put back what they raised and
 	// narrowed (and what the stiff loops made servos).
 	StepBrakes(Table, Model);
@@ -931,8 +960,15 @@ void FRammsMujocoActuationBackend::StepTable(FDriveTable& Table, mjModel_* Model
 		VoteNoSlip(Table, Model, Data);
 		return;
 	}
-	StepDrives(Table, Model, Data, Dt);
-	StepProfiles(Table, Model, Data, Dt);
+	if (Table.bClientCommands)
+	{
+		RestoreStiffened(Table, Model, nullptr);
+	}
+	else
+	{
+		StepDrives(Table, Model, Data, Dt);
+		StepProfiles(Table, Model, Data, Dt);
+	}
 	// ...and the stop written for the step about to run, last: over whatever the loops and profiles staged, and
 	// with a stiff loop dropped in this step already a plain motor again.
 	AMjArticulation* const Art = Table.Articulation;
@@ -1037,7 +1073,7 @@ void FRammsMujocoActuationBackend::StepBrakes(FDriveTable& Table, mjModel_* Mode
 			Brake.Model = Model;
 			Brake.DofAdr = bFound ? Model->jnt_dofadr[Joint] : INDEX_NONE;
 		}
-		const bool	   bHold = Table.bAlive && Brake.bEngaged && Brake.Model == Model && Brake.DofAdr >= 0 && Brake.DofAdr < Model->nv;
+		const bool	   bHold = Table.bAlive && !Table.bClientCommands && Brake.bEngaged && Brake.Model == Model && Brake.DofAdr >= 0 && Brake.DofAdr < Model->nv;
 		mjtNum* const  Ref = bHold || Brake.RaisedIn == Model ? &Model->dof_solref[Brake.DofAdr * mjNREF] : nullptr;
 		mjtNum* const  Imp = Ref ? &Model->dof_solimp[Brake.DofAdr * mjNIMP] : nullptr;
 		if (bHold)
@@ -1662,7 +1698,7 @@ void FRammsMujocoActuationBackend::StepCaps(FDriveTable& Table, mjModel_* Model)
 		FPhysicsCap& Cap = It.Value();
 		const int32	 Id = Cap.ActuatorId;
 		const bool	 bValid = Cap.Model == Model && Id >= 0 && Id < Model->nu;
-		const bool	 bLive = bCapsOn && Table.bAlive && !Cap.bRemove && bValid;
+		const bool	 bLive = bCapsOn && Table.bAlive && !Table.bClientCommands && !Cap.bRemove && bValid;
 		if (bLive)
 		{
 			if (!Table.CapOriginal.Contains(Id))
