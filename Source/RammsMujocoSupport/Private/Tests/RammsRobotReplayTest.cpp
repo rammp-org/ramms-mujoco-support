@@ -8,6 +8,8 @@
 
 #include "RammsRobotReplay.h"
 
+#include <limits>
+
 #if WITH_DEV_AUTOMATION_TESTS
 
 namespace
@@ -53,6 +55,18 @@ bool FRammsRobotReplayRecording::RunTest(const FString& Parameters)
 	TestTrue(TEXT("half way between two frames"), Half.GetLocation().Equals(FVector(50, 0, 100), 1e-3));
 	TestNearlyEqual(TEXT("and half the turn, which to the left is negative here"), Half.Rotator().Yaw, -45.0, 1e-3);
 	TestTrue(TEXT("past its last frame it stays there"), R.Pose(1, 0, 9.0).GetLocation().Equals(FVector(500, 0, 0), 1e-3));
+	TestTrue(TEXT("and before its first at that"), R.Pose(0, 0, -1.0).GetLocation().Equals(FVector(0, 0, 100), 1e-3));
+	{
+		// The same turn with its quaternion's sign the other way, as MuJoCo may have it from one frame to the next.
+		TArray<float> Flipped = Numbers;
+		Flipped[17] = -H;
+		Flipped[20] = -H;
+		FRammsReplayRecording F;
+		if (TestTrue(TEXT("read, a sign the other way"), F.Parse(Recorded(Header, Flipped), Why)))
+		{
+			TestNearlyEqual(TEXT("it turns the short way all the same"), F.Pose(0, 0, 0.05).Rotator().Yaw, -45.0, 1e-3);
+		}
+	}
 	if (TestEqual(TEXT("ground"), R.Robots[0].Ground.Num(), 1) && TestEqual(TEXT("its corners"), R.Robots[0].Ground[0].Top.Num(), 3))
 	{
 		TestTrue(TEXT("one of them"), R.Robots[0].Ground[0].Top[2].Equals(FVector(100, -200, 10), 1e-6));
@@ -60,8 +74,10 @@ bool FRammsRobotReplayRecording::RunTest(const FString& Parameters)
 		TestEqual(TEXT("its color"), R.Robots[0].Ground[0].Color, FLinearColor::Red);
 	}
 
-	TArray<float> Short = Numbers;
+	TArray<float> Short = Numbers, Long = Numbers, NoNumber = Numbers;
 	Short.Pop();
+	Long.Add(0.0f);
+	NoNumber[3] = std::numeric_limits<float>::quiet_NaN();
 	struct FWrong
 	{
 		const TCHAR*  What;
@@ -70,6 +86,11 @@ bool FRammsRobotReplayRecording::RunTest(const FString& Parameters)
 	const FWrong Wrong[] = {
 		{ TEXT("no recording"), { 1, 2, 3 } },
 		{ TEXT("a number short"), Recorded(Header, Short) },
+		{ TEXT("a number too many"), Recorded(Header, Long) },
+		{ TEXT("a pose that is no number"), Recorded(Header, NoNumber) },
+		{ TEXT("more frames than there can be"),
+			Recorded(TEXT("{\"bodies\":[\"base\",\"wheel\"],\"fps\":10,\"robots\":[{\"frames\":2147483647},{\"frames\":2147483647}]}"), Numbers) },
+		{ TEXT("no frames a second"), Recorded(TEXT("{\"bodies\":[\"base\"],\"fps\":0,\"robots\":[{\"frames\":1}]}"), { 0, 0, 0, 1, 0, 0, 0 }) },
 		{ TEXT("a header of nothing"), Recorded(TEXT("{}"), {}) },
 		{ TEXT("a header cut short"), Recorded(Header.Left(40), {}) },
 		{ TEXT("no robots"), Recorded(TEXT("{\"bodies\":[\"base\"],\"fps\":10,\"robots\":[]}"), {}) },
@@ -81,6 +102,36 @@ bool FRammsRobotReplayRecording::RunTest(const FString& Parameters)
 		TArray<uint8> Copy = W.Bytes;
 		TestFalse(W.What, R.Parse(MoveTemp(Copy), Why));
 		TestFalse(FString::Printf(TEXT("%s: it says why (%s)"), W.What, *Why), Why.IsEmpty());
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRammsRobotReplayCommand, "Ramms.MuJoCo.RobotReplay.Command", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRammsRobotReplayCommand::RunTest(const FString& Parameters)
+{
+	const struct
+	{
+		const TCHAR* Typed;
+		const TCHAR* Path;
+		float		 Speed;
+	} Cases[] = {
+		{ TEXT("C:/runs/a.rrpl"), TEXT("C:/runs/a.rrpl"), 1.0f },
+		{ TEXT("C:/runs/a.rrpl 0.5"), TEXT("C:/runs/a.rrpl"), 0.5f },
+		{ TEXT("\"C:/Unreal Projects/a.rrpl\""), TEXT("C:/Unreal Projects/a.rrpl"), 1.0f },
+		{ TEXT("\"C:/Unreal Projects/run 2\" 3"), TEXT("C:/Unreal Projects/run 2"), 3.0f },
+		{ TEXT("C:/Unreal Projects/a.rrpl 2"), TEXT("C:/Unreal Projects/a.rrpl"), 2.0f },
+		{ TEXT("\"C:/Unreal Projects/a.rrpl"), TEXT("C:/Unreal Projects/a.rrpl"), 1.0f },
+	};
+	for (const auto& C : Cases)
+	{
+		TArray<FString> Words; // as the console parts them
+		FString(C.Typed).ParseIntoArrayWS(Words);
+		FString Path;
+		float	Speed = 0.0f;
+		ARammsRobotReplay::ReadCommand(Words, Path, Speed);
+		TestEqual(FString::Printf(TEXT("%s: the file"), C.Typed), Path, FString(C.Path));
+		TestEqual(FString::Printf(TEXT("%s: the speed"), C.Typed), Speed, C.Speed);
 	}
 	return true;
 }

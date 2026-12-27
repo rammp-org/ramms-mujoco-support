@@ -13,6 +13,7 @@
 #include "Engine/StaticMesh.h"
 #include "EngineUtils.h"
 #include "GameFramework/PlayerController.h"
+#include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Misc/FileHelper.h"
@@ -104,6 +105,11 @@ bool FRammsReplayRecording::Parse(TArray<uint8>&& Bytes, FString& OutWhy)
 			(*O)->TryGetStringField(TEXT("label"), R.Label);
 			R.First = At;
 			At += static_cast<int64>(R.Frames) * Bodies.Num() * NumbersABody;
+			if (At > (Bytes.Num() - Data) / static_cast<int64>(sizeof(float)))
+			{
+				OutWhy = FString::Printf(TEXT("it is cut short: robot %d of it is not all there"), Robots.Num() - 1);
+				return false;
+			}
 			const TArray<TSharedPtr<FJsonValue>>* Ground = nullptr;
 			if ((*O)->TryGetArrayField(TEXT("ground"), Ground))
 			{
@@ -146,6 +152,15 @@ bool FRammsReplayRecording::Parse(TArray<uint8>&& Bytes, FString& OutWhy)
 	Numbers.SetNumUninitialized(IntCastChecked<int32>(At));
 	FMemory::Memcpy(Numbers.GetData(), Bytes.GetData() + Data, At * sizeof(float));
 	Bytes.Empty();
+	for (const float N : Numbers)
+	{
+		if (!FMath::IsFinite(N))
+		{
+			Numbers.Empty();
+			OutWhy = TEXT("a pose of it is no number");
+			return false;
+		}
+	}
 	return true;
 }
 
@@ -228,10 +243,16 @@ UInstancedStaticMeshComponent* ARammsRobotReplay::AddInstances(UStaticMesh* Mesh
 bool ARammsRobotReplay::Load(const FString& Path, AMjArticulation* Source, FString& OutWhy)
 {
 	Clear();
+	const int64 Size = IFileManager::Get().FileSize(*Path);
+	if (Size < 0 || Size > MAX_int32)
+	{
+		OutWhy = Size < 0 ? TEXT("there is no such file") : TEXT("it is over 2 GB, which is more than is read at once: record fewer robots");
+		return false;
+	}
 	TArray<uint8> Bytes;
 	if (!FFileHelper::LoadFileToArray(Bytes, *Path))
 	{
-		OutWhy = TEXT("there is no such file, or it cannot be read");
+		OutWhy = TEXT("it cannot be read");
 		return false;
 	}
 	FRammsReplayRecording Read;
@@ -293,6 +314,7 @@ bool ARammsRobotReplay::Load(const FString& Path, AMjArticulation* Source, FStri
 		return false;
 	}
 	Recording = MoveTemp(Read);
+	LooksOf = Source;
 	const int32 N = Recording.Robots.Num();
 	Beside = Columns > 0 ? FMath::Min(Columns, N) : FMath::Clamp(FMath::RoundToInt32(FMath::Sqrt(N * Spacing.X / Spacing.Y)), 1, N);
 
@@ -302,7 +324,8 @@ bool ARammsRobotReplay::Load(const FString& Path, AMjArticulation* Source, FStri
 	TArray<TArray<UMaterialInterface*>>			 Materials;
 	for (UStaticMeshComponent* Part : Seen)
 	{
-		if (!Part || !Part->GetStaticMesh() || !Part->IsVisible() || Part->IsA<UInstancedStaticMeshComponent>())
+		// (Not what only a camera of the simulation sees: URLab's copy of the robot in one color a body, for segmentation.)
+		if (!Part || !Part->GetStaticMesh() || !Part->IsVisible() || Part->bVisibleInSceneCaptureOnly || Part->IsA<UInstancedStaticMeshComponent>())
 		{
 			continue;
 		}
@@ -329,6 +352,12 @@ bool ARammsRobotReplay::Load(const FString& Path, AMjArticulation* Source, FStri
 		}
 		Looks[L].Parts.Add({ *At, Part->GetComponentTransform().GetRelativeTransform(Body->GetComponentTransform()) });
 		++Parts;
+	}
+	if (Parts == 0)
+	{
+		OutWhy = FString::Printf(TEXT("no static mesh of %s is to be seen, to take the looks of"), *Source->GetName());
+		Clear();
+		return false;
 	}
 	for (FLook& L : Looks)
 	{
@@ -418,19 +447,20 @@ void ARammsRobotReplay::AddGround()
 
 void ARammsRobotReplay::Show()
 {
-	const int32 N = Recording.Robots.Num(), B = Recording.Bodies.Num();
-	if (N == 0 || Shown == Time)
+	const int32	 N = Recording.Robots.Num(), B = Recording.Bodies.Num();
+	const double Now = FMath::Min(Time, Recording.Seconds()); // (past the end nothing moves)
+	if (N == 0 || Shown == Now)
 	{
 		return;
 	}
-	Shown = Time;
+	Shown = Now;
 	TArray<FTransform> At; // every body of every robot
 	At.SetNum(N * B);
 	ParallelFor(N, [&](int32 r) {
 		const FTransform L = Lane(r);
 		for (int32 b = 0; b < B; ++b)
 		{
-			At[r * B + b] = Recording.Pose(r, b, Time) * L;
+			At[r * B + b] = Recording.Pose(r, b, Now) * L;
 		}
 	});
 	ParallelFor(Looks.Num(), [&](int32 k) {
@@ -447,7 +477,7 @@ void ARammsRobotReplay::Show()
 	{
 		if (UInstancedStaticMeshComponent* C = L.Instances.Get())
 		{
-			C->BatchUpdateInstancesTransforms(0, L.Now, /*bWorldSpace=*/false, /*bMarkRenderStateDirty=*/true, /*bTeleport=*/false);
+			C->BatchUpdateInstancesTransforms(0, L.Now, /*bWorldSpace=*/false, /*bMarkRenderStateDirty=*/false, /*bTeleport=*/false);
 		}
 	}
 }
@@ -553,19 +583,7 @@ ARammsRobotReplay* ARammsRobotReplay::PlayFile(const UObject* WorldContext, cons
 		UE_LOG(LogRammsRobotReplay, Error, TEXT("%s: nothing is playing to show it in"), *Path);
 		return nullptr;
 	}
-	for (TActorIterator<ARammsRobotReplay> It(World); It; ++It)
-	{
-		It->Destroy();
-	}
-	// Beside the level's robot, clear of its street, at the height it is at.
-	FVector At = FVector::ZeroVector;
-	for (TActorIterator<AMjArticulation> It(World); It; ++It)
-	{
-		const TArray<UMjBody*> Bodies = It->GetBodies();
-		At = (Bodies.IsEmpty() || !Bodies[0] ? It->GetActorLocation() : Bodies[0]->GetComponentLocation()) * FVector(1.0, 1.0, 0.0);
-		break;
-	}
-	ARammsRobotReplay* Replay = World->SpawnActor<ARammsRobotReplay>(ARammsRobotReplay::StaticClass(), FTransform(At));
+	ARammsRobotReplay* Replay = World->SpawnActor<ARammsRobotReplay>();
 	FString			   Why;
 	if (!Replay || !Replay->Load(Path, nullptr, Why))
 	{
@@ -576,22 +594,65 @@ ARammsRobotReplay* ARammsRobotReplay::PlayFile(const UObject* WorldContext, cons
 		}
 		return nullptr;
 	}
-	Replay->SetActorLocation(At + FVector(0.0, 0.5 * Replay->Beside * Replay->Spacing.Y + 2500.0, 0.0));
+	// (Only now that there is another: a file that is none leaves what plays.)
+	for (TActorIterator<ARammsRobotReplay> It(World); It; ++It)
+	{
+		if (*It != Replay)
+		{
+			It->Destroy();
+		}
+	}
+	// Beside the robot it looks as, clear of its street; what the recording has at height 0 is there in the level too.
+	const AMjArticulation* Robot = Replay->LooksOf.Get();
+	const TArray<UMjBody*> Bodies = Robot ? Robot->GetBodies() : TArray<UMjBody*>();
+	const FVector		   At = !Bodies.IsEmpty() && Bodies[0] ? Bodies[0]->GetComponentLocation() : (Robot ? Robot->GetActorLocation() : FVector::ZeroVector);
+	Replay->SetActorLocation(FVector(At.X, At.Y + 0.5 * Replay->Beside * Replay->Spacing.Y + 2500.0, 0.0));
 	Replay->Speed = PlaySpeed;
 	Replay->SetViewed(true);
 	return Replay;
+}
+
+void ARammsRobotReplay::ReadCommand(const TArray<FString>& Words, FString& OutPath, float& OutSpeed)
+{
+	// The console parts its words at every space, those of a quoted path too.
+	FString Rest = FString::Join(Words, TEXT(" "));
+	OutSpeed = 1.0f;
+	if (Rest.RemoveFromStart(TEXT("\"")))
+	{
+		FString Speed;
+		if (Rest.Split(TEXT("\""), &OutPath, &Speed))
+		{
+			Speed.TrimStartAndEndInline();
+			OutSpeed = Speed.IsNumeric() ? FCString::Atof(*Speed) : OutSpeed;
+		}
+		else
+		{
+			OutPath = Rest;
+		}
+		return;
+	}
+	if (Words.Num() > 1 && Words.Last().IsNumeric())
+	{
+		OutSpeed = FCString::Atof(*Words.Last());
+		Rest.LeftChopInline(Words.Last().Len() + 1);
+	}
+	OutPath = Rest;
 }
 
 namespace
 {
 	ARammsRobotReplay* Playing(UWorld* World)
 	{
-		TActorIterator<ARammsRobotReplay> It(World);
-		if (!It)
+		// (One that is placed in a level that is being edited is its maker's.)
+		if (World && World->IsGameWorld())
 		{
-			UE_LOG(LogRammsRobotReplay, Display, TEXT("no robot replay is playing (ramms.RobotReplay <file>)"));
+			if (TActorIterator<ARammsRobotReplay> It(World); It)
+			{
+				return *It;
+			}
 		}
-		return It ? *It : nullptr;
+		UE_LOG(LogRammsRobotReplay, Display, TEXT("no robot replay is playing (ramms.RobotReplay <file>)"));
+		return nullptr;
 	}
 
 	FAutoConsoleCommandWithWorldAndArgs GRobotReplay(TEXT("ramms.RobotReplay"),
@@ -602,7 +663,10 @@ namespace
 				UE_LOG(LogRammsRobotReplay, Display, TEXT("ramms.RobotReplay <file> [speed]"));
 				return;
 			}
-			ARammsRobotReplay::PlayFile(World, Args[0].TrimQuotes(), Args.Num() > 1 ? FCString::Atof(*Args[1]) : 1.0f);
+			FString Path;
+			float	Speed = 1.0f;
+			ARammsRobotReplay::ReadCommand(Args, Path, Speed);
+			ARammsRobotReplay::PlayFile(World, Path, Speed);
 		}));
 	FAutoConsoleCommandWithWorldAndArgs GRobotReplaySpeed(TEXT("ramms.RobotReplay.Speed"), TEXT("ramms.RobotReplay.Speed <x>: times as fast as it was; 0: it stands still."),
 		FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World) {

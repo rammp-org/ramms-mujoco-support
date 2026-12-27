@@ -61,7 +61,8 @@ private:
  * Many recorded robots at once, each on ground of its own, side by side: hundreds of curb crossings of a bench, say, played together.
  *
  * It takes its looks from a robot of the same kind in the level: every visible static mesh of that one, by the body it is on, is drawn
- * once a recorded robot as an instance. Nothing is simulated, so a hundred cost what drawing them does.
+ * once a recorded robot as an instance (skeletal and generated meshes are not). Nothing is simulated, so a hundred cost what drawing
+ * them does.
  *
  * In a level that is playing with that robot:
  *
@@ -80,6 +81,9 @@ public:
 	/** Plays a recording beside the level's robot, in place of the one before. Null, and why in the log, where it cannot be. */
 	UFUNCTION(BlueprintCallable, Category = "Ramms|Replay", meta = (WorldContext = "WorldContext"))
 	static ARammsRobotReplay* PlayFile(const UObject* WorldContext, const FString& Path, float PlaySpeed = 1.0f);
+
+	/** The file and the speed that ramms.RobotReplay's words name: a path with spaces comes in several, in quotes or not. */
+	static void ReadCommand(const TArray<FString>& Words, FString& OutPath, float& OutSpeed);
 
 	/** Makes the robots of a recording, looking as Source does (null: the level's robot that has its bodies). */
 	UFUNCTION(BlueprintCallable, Category = "Ramms|Replay")
@@ -164,5 +168,6 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<ACameraActor> Camera;
 
-	TWeakObjectPtr<AActor> ViewedBefore;
+	TWeakObjectPtr<AActor>				  ViewedBefore;
+	TWeakObjectPtr<const AMjArticulation> LooksOf;
 };
