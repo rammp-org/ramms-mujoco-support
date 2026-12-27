@@ -36,6 +36,8 @@ public class RammsMujocoSupport : ModuleRules
 			// Runtime-built meshes for the compiled-geom renderer (visuals for
 			// <attach>/<model>-spliced content that has no URLab components).
 			"ProceduralMeshComponent",
+			// The header of a recording of many robots (ARammsRobotReplay).
+			"Json",
 			// The Chaos articulation builder: runtime convex shapes, mass properties and a physics-rate
 			// callback on the world's solver.
 			"PhysicsCore",

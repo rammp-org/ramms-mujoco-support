@@ -141,6 +141,36 @@ it unless the MJCF `<exclude>`s the pair. RammsWorldGen's `Tools/simready_mjcf.p
 Tests and measurements are in ramms-sim's `Scripts/pie_tests/chaos_articulation/` and
 `doc/chaos_physics_backend_plan.md`.
 
+## Many recorded robots at once
+
+`ARammsRobotReplay` plays what a simulation outside Unreal recorded of many robots of one kind: a hundred curb crossings
+of ramms-sim's bench side by side, say, each on ground of its own. Nothing of it is simulated here. The robots look as the
+one in the level does: every visible static mesh of that `AMjArticulation`, by the MuJoCo body it is on, is drawn as an
+instance a recorded robot, so no mesh or material goes into the file. What is no static mesh (skeletal ones, what is made
+as the level begins) is not drawn, and of a robot that has none nothing is.
+
+In a level that is playing with a robot of that kind:
+
+| Console | |
+|---|---|
+| `ramms.RobotReplay <file> [speed]` | plays the file beside the level's robot, in a loop, and shows all of it |
+| `ramms.RobotReplay.Speed <x>` | times as fast as it was; 0: it stands still |
+| `ramms.RobotReplay.Time <s>` | to that time of the recording |
+| `ramms.RobotReplay.Stop` | the robots are gone, and the view is as before |
+
+From a Blueprint: `PlayFile`, or place the actor and call `Load`. `Spacing` and `Columns` lay them out.
+
+`mujoco/robot_host/recording.py` in ramms-sim writes the files, from anything with robots in MuJoCo; the format is in
+`RammsRobotReplay.h`. `Scripts/curb_bench/curb_bench.py replay <run> --unreal` does it for a run of crossings, and plays it.
+
+It is for the editor, and has not been tried in a packaged build: there a material is drawn on instances only if it was
+saved with *Used with Instanced Static Meshes* on, and URLab's `M_MuJoCo_Master` is not. (The editor turns that on by
+itself while it plays, so it may ask to save the material when it closes. There is no need to.) A file over 2 GB is not
+read: that is about a thousand crossings.
+
+Each frame moves every instance. A robot of 168 bodies and 516 meshes runs in the editor at 45 frames a second 36 at a
+time, at 38 a hundred at a time and at 27 three hundred at a time; standing still, all of those run at 65 to 70.
+
 ## Generated worlds in MuJoCo
 
 A RammsWorldGen level (an `ARammsWorldGenerator`) reaches MuJoCo exactly: **`ARammsMjWorldGenContributor`**
